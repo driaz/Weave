@@ -9,7 +9,10 @@
 //   node scripts/summarizeVoiceSession.mjs <session_id> --write
 //       Full generate → parse → embed → insert flow, one transaction per
 //       session-generation. Skip-by-default: if the session has any active
-//       (non-superseded) generation, skips without calling Opus.
+//       (non-superseded) generation, skips without calling Opus. The insert
+//       itself is insert_voice_session_deposits (migration 045) — the same
+//       SQL function the media server calls at session end — which re-checks
+//       the skip under a per-session lock.
 //
 //   node scripts/summarizeVoiceSession.mjs <session_id> --write --regenerate
 //       Flips skip semantics to supersede semantics: inserts generation N+1
@@ -25,8 +28,8 @@
 //       with no active generation. QA sessions never reach the loop (no Opus
 //       calls spent on them) and the end-of-run coverage line counts real
 //       sessions. Valid only with --all. Skip-by-default and no-retry are
-//       unchanged; a real session with no utterances is logged FAILED before
-//       any Opus call, on this run and every rerun.
+//       unchanged; a real session with no utterances is logged as skipped
+//       (not FAILED) before any Opus call, and does not fail the run.
 //
 //   node scripts/summarizeVoiceSession.mjs --register-prompt
 //       Inserts (version, body) of the current prompt file into
@@ -49,13 +52,21 @@
 
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { backfillCoverageQuery, backfillSessionsQuery } from './lib/backfillSessions.mjs'
 import {
+  backfillCoverageQuery,
+  backfillSessionsQuery,
+  classifyBackfillError,
+} from './lib/backfillSessions.mjs'
+import {
+  assembleTranscript,
   computePromptVersion,
   embedBodies,
   insertGeneration,
   parseSummary,
   registerPrompt,
+  requestSummary,
+  SUMMARY_MODEL,
+  SUMMARY_PROMPT_URL,
 } from './lib/depositsWritePath.mjs'
 
 const env = Object.fromEntries(
@@ -77,7 +88,9 @@ const GEMINI_KEY = process.env.VITE_GEMINI_API_KEY || env.VITE_GEMINI_API_KEY
 // must never live in a file in this repo.
 const RW_DB_URL = process.env.WEAVE_PROD_RW_DATABASE_URL
 
-const MODEL = 'claude-opus-4-6'
+// The model is named once, in media-server/src/deposits/core.mjs, and shared
+// with the server's automatic path.
+const MODEL = SUMMARY_MODEL
 
 // ------- argument parsing -------
 
@@ -148,16 +161,20 @@ function roQuery(sql) {
 
 function loadPrompt() {
   try {
-    return readFileSync(new URL('../prompts/voiceSessionSummary.txt', import.meta.url), 'utf8')
+    // One prompt file, shipped in the media-server image and read from there
+    // by this script too — so both hash the same bytes.
+    return readFileSync(SUMMARY_PROMPT_URL, 'utf8')
   } catch {
-    console.error('Missing prompts/voiceSessionSummary.txt — the summarization prompt file is required.')
+    console.error('Missing media-server/prompts/voiceSessionSummary.txt — the summarization prompt file is required.')
     process.exit(1)
   }
 }
 
 // Transcript fetch + the fail-loud checks (SELECT only; embedding column
 // untouched — vector-less rows are a known valid state). Throws instead of
-// exiting so --all can log the casualty and continue.
+// exiting so --all can log the casualty and continue. The checks themselves
+// are assembleTranscript (shared with the server); a session with no rows
+// throws NoUtterancesError.
 function fetchTranscript(sessionId) {
   const sql = `
     SELECT coalesce(json_agg(json_build_object(
@@ -168,51 +185,11 @@ function fetchTranscript(sessionId) {
     FROM voice_utterances
     WHERE session_id = '${sessionId}'
   `
-  const rows = JSON.parse(roQuery(sql).trim())
-
-  if (rows.length === 0) throw new Error(`no utterance rows — nothing to summarize`)
-
-  const gaps = []
-  for (let i = 0; i < rows.length; i++) {
-    if (rows[i].utterance_index !== i) gaps.push(`expected index ${i}, found ${rows[i].utterance_index}`)
-  }
-  if (gaps.length > 0) throw new Error(`non-contiguous utterance_index:\n  ${gaps.join('\n  ')}`)
-
-  const empty = rows.filter((r) => !r.text || r.text.trim().length === 0)
-  if (empty.length > 0) {
-    throw new Error(`empty/whitespace-only text at index(es): ${empty.map((r) => r.utterance_index).join(', ')}`)
-  }
-
-  return rows.map((r) => `${r.speaker.toUpperCase()}: ${r.text}`).join('\n')
+  return assembleTranscript(JSON.parse(roQuery(sql).trim()))
 }
 
-async function callOpus(systemPrompt, transcript) {
-  const resp = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'x-api-key': API_KEY,
-      'anthropic-version': '2023-06-01',
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: MODEL,
-      max_tokens: 16000,
-      thinking: { type: 'adaptive' },
-      system: systemPrompt,
-      messages: [{ role: 'user', content: transcript }],
-    }),
-  })
-
-  if (!resp.ok) throw new Error(`Anthropic API error ${resp.status}: ${await resp.text()}`)
-
-  const message = await resp.json()
-  const summary = message.content
-    .filter((b) => b.type === 'text')
-    .map((b) => b.text)
-    .join('\n')
-  if (!summary.trim()) throw new Error(`API returned no text content (stop_reason: ${message.stop_reason})`)
-
-  return { summary, usage: message.usage ?? null }
+function callOpus(systemPrompt, transcript) {
+  return requestSummary({ apiKey: API_KEY, systemPrompt, transcript })
 }
 
 function saveSummary(sessionId, summary) {
@@ -260,6 +237,12 @@ async function writeSession(sessionId, { systemPrompt, promptVersion, regenerate
     promptVersion,
     regenerate,
   })
+
+  // The function skipped: a generation landed between the check above and
+  // the insert (e.g. the server's session-end fire). The draw is discarded.
+  if (generation === null) {
+    return { outcome: 'skipped (active generation exists)', deposits: 0, usage }
+  }
 
   return { outcome: `written gen ${generation}`, deposits: rows.length, usage }
 }
@@ -392,8 +375,13 @@ for (const id of sessionIds) {
     else written++
     console.log(`${id}  ${result.outcome}  deposits=${result.deposits}  ${formatUsage(result.usage)}`)
   } catch (err) {
-    failed++
-    console.log(`${id}  FAILED — ${err.message.split('\n')[0]}`)
+    if (classifyBackfillError(err, { realOnly: REAL_ONLY }) === 'skipped') {
+      skipped++
+      console.log(`${id}  skipped (no utterances)  deposits=0  tokens n/a`)
+    } else {
+      failed++
+      console.log(`${id}  FAILED — ${err.message.split('\n')[0]}`)
+    }
   }
 }
 

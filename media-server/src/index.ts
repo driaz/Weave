@@ -20,6 +20,12 @@ import { registerAgentRecallRoute } from './agentRecall.js'
 import { supabaseRecallReads } from './agentRecallDeps.js'
 import { embedQueryText } from './embed.js'
 import { admin } from './supabase.js'
+import { loadSummaryPrompt } from './deposits/prompt.js'
+import { requestSummary, SUMMARY_MODEL } from './deposits/core.mjs'
+import { supabaseDepositStore } from './deposits/depositStore.js'
+import { createDepositGenerator } from './deposits/generateDeposits.js'
+import { depositsEnabled, registerVoiceDepositsRoute } from './deposits/depositsRoute.js'
+import { createDepositSweep } from './deposits/depositsSweep.js'
 
 const PORT = Number(process.env.PORT ?? 3000)
 
@@ -384,5 +390,73 @@ registerAgentRecallRoute(app, {
   embedQuery: embedQueryText,
   ...supabaseRecallReads(admin),
 })
+
+// Voice-session deposits: generated when a session ends (POST from the
+// client) with a periodic sweep as the backstop. DEPOSITS_AUTO_ENABLED is
+// the kill switch — anything but '1' turns both off. A prompt file that
+// cannot be read turns them off too, loudly, rather than taking the rest of
+// the server (TTS, STT) down with it.
+const SUMMARY_TIMEOUT_MS = 10 * 60 * 1000
+const depositStore = supabaseDepositStore(admin)
+const summaryPrompt = loadSummaryPrompt(app.log)
+const depositsOn = () => summaryPrompt !== null && depositsEnabled(process.env.DEPOSITS_AUTO_ENABLED)
+
+const depositGenerator = summaryPrompt
+  ? createDepositGenerator({
+      ...depositStore,
+      prompt: summaryPrompt,
+      summarize: (systemPrompt, transcript) =>
+        requestSummary({
+          apiKey: ANTHROPIC_API_KEY,
+          systemPrompt,
+          transcript,
+          signal: AbortSignal.timeout(SUMMARY_TIMEOUT_MS),
+        }),
+      embed: (text) => embedQueryText(text),
+      log: app.log,
+    })
+  : null
+
+registerVoiceDepositsRoute(app, {
+  isEnabled: depositsOn,
+  verifyUserToken,
+  getSession: depositStore.getSession,
+  generate: (sessionId, firedBy) =>
+    depositGenerator ? depositGenerator.run(sessionId, firedBy) : Promise.resolve(null),
+})
+
+app.log.info(
+  {
+    event: 'deposits.config',
+    enabled: depositsOn(),
+    model: SUMMARY_MODEL,
+    promptVersion: summaryPrompt?.version ?? null,
+  },
+  'deposits config',
+)
+
+if (summaryPrompt && depositGenerator && depositsOn()) {
+  createDepositSweep({
+    isEnabled: depositsOn,
+    promptVersion: summaryPrompt.version,
+    isPromptRegistered: depositStore.isPromptRegistered,
+    listCandidates: depositStore.listCandidates,
+    generate: (sessionId, firedBy) => depositGenerator.run(sessionId, firedBy),
+    log: app.log,
+  }).start()
+
+  // Fail loud at boot, not at the first session end.
+  depositStore
+    .isPromptRegistered(summaryPrompt.version)
+    .then((registered) => {
+      if (!registered) {
+        app.log.error(
+          { event: 'deposits.prompt_unregistered', promptVersion: summaryPrompt.version },
+          'deposits: prompt version is not registered in summarization_prompts — nothing will be written until it is',
+        )
+      }
+    })
+    .catch((err: unknown) => app.log.error({ err, event: 'deposits.prompt_check_failed' }, 'deposits: prompt check failed'))
+}
 
 await app.listen({ host: '0.0.0.0', port: PORT })

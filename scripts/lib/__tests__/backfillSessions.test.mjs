@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { backfillCoverageQuery, backfillSessionsQuery } from '../backfillSessions.mjs'
+import { backfillCoverageQuery, backfillSessionsQuery, classifyBackfillError } from '../backfillSessions.mjs'
+import { assembleTranscript } from '../depositsWritePath.mjs'
 
 const squash = (sql) => sql.replace(/\s+/g, ' ').trim()
 
@@ -33,5 +34,29 @@ describe('backfillCoverageQuery', () => {
     const sql = backfillCoverageQuery({ realOnly: true })
     expect(sql).toContain('FROM real_voice_session_deposits')
     expect(sql).toContain("FROM voice_sessions WHERE session_kind = 'real'")
+  })
+})
+
+describe('classifyBackfillError', () => {
+  const emptySession = () => {
+    try {
+      assembleTranscript([])
+    } catch (err) {
+      return err
+    }
+  }
+
+  it('counts a real session with no utterances as skipped under --real-only', () => {
+    expect(classifyBackfillError(emptySession(), { realOnly: true })).toBe('skipped')
+  })
+
+  it('keeps every other throw a failure under --real-only', () => {
+    expect(classifyBackfillError(new Error('Anthropic API error 529'), { realOnly: true })).toBe('failed')
+    expect(classifyBackfillError(new Error('non-contiguous utterance_index'), { realOnly: true })).toBe('failed')
+  })
+
+  it('leaves plain --all unchanged: an empty session is still a failure there', () => {
+    expect(classifyBackfillError(emptySession())).toBe('failed')
+    expect(classifyBackfillError(emptySession(), { realOnly: false })).toBe('failed')
   })
 })

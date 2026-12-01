@@ -8,6 +8,8 @@ primary_region = "ewr"
   force_https = true
   auto_stop_machines = true
   auto_start_machines = true
+  # Keep at 1: the voice-deposits sweep is an in-process timer and only runs
+  # while a machine is up (src/deposits/depositsSweep.ts).
   min_machines_running = 1
   [http_service.concurrency]
     type = "requests"

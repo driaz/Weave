@@ -24,12 +24,17 @@
  *     never throws into the caller. The utterance row keeps
  *     embedding = null and is recoverable later by re-embedding from
  *     `text`.
+ *   - After end_voice_session persists, the controller fires
+ *     `requestDeposits(sessionId)` — a non-blocking POST telling the media
+ *     server the session ended, so it can write the session's deposits
+ *     server-side. Fire-and-forget: its outcome never reaches the caller.
  *   - This controller does NOT touch the voiceSessionStore /
  *     vadController state machine. Wiring those together lives in
  *     Prompt B (mic-modal integration).
  */
 
 import { embedText } from '../embeddingService'
+import { requestVoiceDeposits } from './depositsTrigger'
 import { deriveSessionKind } from './deriveSessionKind'
 import { persistence } from '../../persistence'
 import type {
@@ -110,6 +115,12 @@ export interface VoiceSessionControllerDeps {
   writeUtterance?: typeof persistence.voiceUtterances.writeUtterance
   updateUtteranceEmbedding?: typeof persistence.voiceUtterances.updateUtteranceEmbedding
   embedText?: typeof embedText
+  /**
+   * Session-end fire for deposits. Deliberately has NO default in the
+   * factory — a controller built without it never touches the network, so
+   * tests stay hermetic. The module singleton below passes the real one.
+   */
+  requestDeposits?: (sessionId: string) => void | Promise<void>
 }
 
 interface SessionState {
@@ -141,6 +152,7 @@ export function createVoiceSessionController(
   const updateUtteranceEmbedding =
     deps.updateUtteranceEmbedding ?? persistence.voiceUtterances.updateUtteranceEmbedding
   const embedTextFn = deps.embedText ?? embedText
+  const requestDeposits = deps.requestDeposits
 
   let session: SessionState | null = null
 
@@ -340,9 +352,21 @@ export function createVoiceSessionController(
         )
         throw err
       }
+      // Only after ended_at is persisted: the server refuses to summarize a
+      // session that has not ended. Never awaited and never allowed to
+      // throw into the caller — a lost fire is the server sweep's job.
+      if (requestDeposits) {
+        try {
+          void Promise.resolve(requestDeposits(captured.sessionId)).catch((err) =>
+            console.warn('[VoiceSessionController] deposits fire failed:', err),
+          )
+        } catch (err) {
+          console.warn('[VoiceSessionController] deposits fire failed:', err)
+        }
+      }
     },
   }
 }
 
 export const voiceSessionController: VoiceSessionController =
-  createVoiceSessionController()
+  createVoiceSessionController({ requestDeposits: requestVoiceDeposits })
