@@ -121,7 +121,8 @@ When bootstrapping a new Supabase project, apply these in order. The pgvector ex
 
 > **Apply status — 045 (voice session deposit writes):**
 >
-> - **Not applied anywhere yet (2026-12-01).** Written in a cloud session, which cannot reach Postgres. Verified there on a local PostgreSQL 16 scratch database with the `halfvec(3072)` column stood in by `text` (pgvector is not installed in that container): the migration applies; `scripts/045_check_deposit_writes.sql` passes except its embedding-size assertion, which needs real `halfvec`; four concurrent calls for one session wrote exactly one generation; the script's psql insert path wrote, skipped, regenerated and refused an unregistered prompt. The `halfvec` cast, the Supabase role grants and the PostgREST call shape are first exercised on dev.
+> - **Weave-Dev (2026-12-01):** Applied by the owner via `supabase db push` from the PR branch (dry run listed only 045). `scripts/045_check_deposit_writes.sql` then run in the dev SQL Editor: no error, so all 13 assertions passed, including the two a cloud session could not run — the `halfvec(3072)` size refusal and the Supabase role grants. Before that, in the cloud session, the migration was applied to a local PostgreSQL 16 scratch database with the `halfvec` column stood in by `text` (no pgvector there): four concurrent calls for one session wrote exactly one generation, and the script's psql insert path wrote, skipped, regenerated and refused an unregistered prompt. Still unexercised: the PostgREST call shape from the media server.
+> - **Weave-Prod:** not applied yet (2026-12-01). Must be applied before PR #113 merges.
 > - **Order:** dev push → `scripts/045_check_deposit_writes.sql` on dev → prod push → merge the PR (merging deploys the media server) → regenerate `src/types/database.ts`.
 
 ## Deferred cutovers tracked in migration comments
