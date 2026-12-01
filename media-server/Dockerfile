@@ -18,6 +18,9 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY --from=build /app/dist ./dist
+# The voice-session summarization prompt (deposits pipeline). Read at boot
+# from /app/prompts; its sha256 is the prompt version.
+COPY prompts ./prompts
 
 ENV NODE_ENV=production
 ENV PORT=3000

@@ -110,10 +110,57 @@ fly secrets set SUPABASE_URL=... SUPABASE_SERVICE_ROLE_KEY=... \
                 WEAVE_ALLOWED_ORIGINS=https://your-netlify-site.netlify.app
 ```
 
-`fly.toml` sets `auto_stop_machines = true` and `min_machines_running = 0` —
-the machine scales to zero when idle. Cold start is ~10-15s with yt-dlp +
-ffmpeg in the image. Acceptable for a background pipeline triggered by node
-creation.
+`fly.toml` sets `auto_stop_machines = true` and `min_machines_running = 1`:
+one machine in the primary region is always up, extra machines stop when
+idle. Keep it at 1 — the voice-deposits sweep below is an in-process timer
+and only runs while a machine is up.
+
+## Voice-session deposits
+
+When a real voice session ends, the server writes its deposits (the
+session-summary rows in `voice_session_deposits` that feed cross-session
+memory). Same flow as `scripts/summarizeVoiceSession.mjs --write`, sharing
+its logic through `src/deposits/core.mjs`: read transcript → one model call
+→ parse → embed each row → one insert transaction
+(`insert_voice_session_deposits`, migration 045).
+
+- **Fire:** the client POSTs `/api/voice-deposits` `{ session_id }` with the
+  user's JWT after `endSession()` persists. The server checks the session
+  belongs to the caller and has ended, answers 202, waits 20s for a last
+  utterance to land, then generates in the background.
+- **Sweep:** every 10 minutes (first pass 1 minute after boot) the server asks
+  `voice_sessions_needing_deposits` for real sessions that ended over 5
+  minutes ago — or never ended and have been silent for 6 hours — with at
+  least one utterance and no active generation, and attempts up to 5, one at
+  a time. This is what recovers a lost fire: a closed tab, a restart mid-job,
+  a failed model call. A session stops being retried after 3 failed attempts;
+  run the script for it by hand.
+- **Never twice:** the insert function skips, under a per-session lock, when
+  an active generation exists. The server never regenerates.
+- **Not failures:** QA sessions, sessions with no utterances and sessions
+  already covered are recorded as skipped and spend no model call.
+- **Prompt:** `prompts/voiceSessionSummary.txt` ships in the image; its
+  sha256 (first 16 hex) is the prompt version. If that version is not in
+  `summarization_prompts` nothing is written and the server logs at error
+  level (`deposits.prompt_unregistered` at boot, `blocked_prompt_unregistered`
+  per fire). Register with `summarizeVoiceSession.mjs --register-prompt`
+  **before** merging a prompt change.
+- **Model:** `SUMMARY_MODEL` in `src/deposits/core.mjs`, the one place it is
+  named for both the server and the script.
+- **Kill switch:** `DEPOSITS_AUTO_ENABLED`. Only the exact value `1` turns
+  the endpoint and the sweep on; unset (the default) or anything else, the
+  endpoint answers `{ accepted: false, reason: "disabled" }` and the sweep
+  never starts.
+
+  ```bash
+  fly secrets set DEPOSITS_AUTO_ENABLED=1 -a weave-media   # on
+  fly secrets unset DEPOSITS_AUTO_ENABLED -a weave-media   # off
+  ```
+
+- **Record:** every attempt is one row in `voice_session_deposit_runs`
+  (`fired_by`, `outcome`, `generation`, `row_count`, tokens and error in
+  `detail`) and one structured log line (`deposits.fire`, `deposits.written`,
+  `deposits.skipped_*`, `deposits.failed`, `deposits.sweep`).
 
 ## Scaling considerations
 
