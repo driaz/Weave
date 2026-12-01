@@ -20,6 +20,14 @@
 //       Respects skip-by-default. One log line per session; failures are
 //       logged and skipped, no retries — rerun to pick up casualties.
 //
+//   node scripts/summarizeVoiceSession.mjs --all --write --real-only
+//       Same loop, narrower selection: only session_kind = 'real' sessions
+//       with no active generation. QA sessions never reach the loop (no Opus
+//       calls spent on them) and the end-of-run coverage line counts real
+//       sessions. Valid only with --all. Skip-by-default and no-retry are
+//       unchanged; a real session with no utterances is logged FAILED before
+//       any Opus call, on this run and every rerun.
+//
 //   node scripts/summarizeVoiceSession.mjs --register-prompt
 //       Inserts (version, body) of the current prompt file into
 //       summarization_prompts, insert-if-absent. version = sha256 of the
@@ -41,6 +49,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { backfillCoverageQuery, backfillSessionsQuery } from './lib/backfillSessions.mjs'
 import {
   computePromptVersion,
   embedBodies,
@@ -79,8 +88,9 @@ const WRITE = flags.has('--write')
 const REGENERATE = flags.has('--regenerate')
 const ALL = flags.has('--all')
 const REGISTER = flags.has('--register-prompt')
+const REAL_ONLY = flags.has('--real-only')
 
-const known = new Set(['--write', '--regenerate', '--all', '--register-prompt'])
+const known = new Set(['--write', '--regenerate', '--all', '--register-prompt', '--real-only'])
 for (const f of flags) {
   if (!known.has(f)) {
     console.error(`Unknown flag: ${f}`)
@@ -89,6 +99,10 @@ for (const f of flags) {
 }
 if (REGENERATE && !WRITE) {
   console.error('--regenerate is only meaningful with --write')
+  process.exit(1)
+}
+if (REAL_ONLY && !ALL) {
+  console.error('--real-only is only valid with --all (it narrows the backfill selection)')
   process.exit(1)
 }
 if (ALL && !WRITE) {
@@ -265,7 +279,7 @@ const sessionId = positional[0]
 if (!ALL) {
   if (!sessionId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) {
     console.error('Usage: node scripts/summarizeVoiceSession.mjs <session_id (uuid)> [--write] [--regenerate]')
-    console.error('       node scripts/summarizeVoiceSession.mjs --all --write')
+    console.error('       node scripts/summarizeVoiceSession.mjs --all --write [--real-only]')
     console.error('       node scripts/summarizeVoiceSession.mjs --register-prompt')
     process.exit(1)
   }
@@ -345,16 +359,24 @@ if (!ALL) {
 
 // ------- mode: --all (backfill) -------
 
-const sessionIds = roQuery(`SELECT id FROM voice_sessions ORDER BY started_at`)
+const sessionIds = roQuery(backfillSessionsQuery({ realOnly: REAL_ONLY }))
   .trim()
   .split('\n')
   .filter(Boolean)
 
 console.error(`=== deposits backfill ===`)
-console.error(`sessions:        ${sessionIds.length} (skip-by-default — sessions with an active generation are not re-run)`)
+console.error(
+  REAL_ONLY
+    ? `sessions:        ${sessionIds.length} real session(s) without an active generation (--real-only; QA sessions excluded)`
+    : `sessions:        ${sessionIds.length} (skip-by-default — sessions with an active generation are not re-run)`,
+)
 console.error(`prompt version:  ${promptVersion}`)
 console.error(`model:           ${MODEL}`)
-console.error(`expectations:    QA stubs produce honest thin output — one deposit, not an error.`)
+console.error(
+  REAL_ONLY
+    ? `expectations:    Short real sessions produce honest thin output — one deposit, not an error.`
+    : `expectations:    QA stubs produce honest thin output — one deposit, not an error.`,
+)
 console.error(`                 Budget order-of-magnitude: a few dollars total, ~5 cents per rich session.`)
 console.error(`                 Sequential, no retries — failures are logged and skipped; rerun to pick up casualties.`)
 console.error(``)
@@ -379,9 +401,7 @@ console.error(``)
 console.error(`=== backfill summary ===`)
 console.error(`written: ${written}   skipped: ${skipped}   failed: ${failed}`)
 
-const coverage = roQuery(
-  `SELECT (SELECT count(DISTINCT session_id) FROM active_voice_session_deposits) || ' / ' || (SELECT count(*) FROM voice_sessions)`,
-).trim()
-console.error(`coverage: ${coverage} sessions have active deposits`)
+const coverage = roQuery(backfillCoverageQuery({ realOnly: REAL_ONLY })).trim()
+console.error(`coverage: ${coverage} ${REAL_ONLY ? 'real sessions' : 'sessions'} have active deposits`)
 
 process.exit(failed > 0 ? 1 : 0)
