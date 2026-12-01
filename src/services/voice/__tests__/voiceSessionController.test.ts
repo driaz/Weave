@@ -332,6 +332,79 @@ describe('VoiceSessionController', () => {
     expect(controller.getSessionId()).toBeNull()
   })
 
+  it('endSession fires the deposits request once, after ended_at is persisted', async () => {
+    const order: string[] = []
+    const requestDeposits = vi.fn(async () => {
+      order.push('fire')
+    })
+    const { deps } = makeDeps({
+      endSession: vi.fn(async () => {
+        order.push('persist')
+        return {} as never
+      }),
+      requestDeposits,
+    })
+    const controller = createVoiceSessionController(deps)
+    await controller.startSession({ anchorEdgeId: null, boardSnapshot: emptySnapshot })
+
+    await controller.endSession({ endReason: 'user_closed' })
+
+    expect(requestDeposits).toHaveBeenCalledOnce()
+    expect(requestDeposits).toHaveBeenCalledWith('session-123')
+    expect(order).toEqual(['persist', 'fire'])
+  })
+
+  it('endSession does not wait for the deposits request and survives its failure', async () => {
+    const rejecting = makeDeps({
+      requestDeposits: vi.fn(() => new Promise<void>(() => {})), // never settles
+    })
+    const hanging = createVoiceSessionController(rejecting.deps)
+    await hanging.startSession({ anchorEdgeId: null, boardSnapshot: emptySnapshot })
+    await expect(hanging.endSession({ endReason: 'user_closed' })).resolves.toBeUndefined()
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    for (const requestDeposits of [
+      vi.fn(async () => {
+        throw new Error('network down')
+      }),
+      vi.fn(() => {
+        throw new Error('sync throw')
+      }),
+    ]) {
+      const controller = createVoiceSessionController(makeDeps({ requestDeposits }).deps)
+      await controller.startSession({ anchorEdgeId: null, boardSnapshot: emptySnapshot })
+      await expect(controller.endSession({ endReason: 'user_closed' })).resolves.toBeUndefined()
+      expect(requestDeposits).toHaveBeenCalledOnce()
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(warn).toHaveBeenCalled()
+    warn.mockRestore()
+  })
+
+  it('endSession does not fire the deposits request when the persist fails', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const requestDeposits = vi.fn()
+    const { deps } = makeDeps({
+      endSession: vi.fn(async () => {
+        throw new Error('persist failed')
+      }),
+      requestDeposits,
+    })
+    const controller = createVoiceSessionController(deps)
+    await controller.startSession({ anchorEdgeId: null, boardSnapshot: emptySnapshot })
+
+    await expect(controller.endSession({ endReason: 'user_closed' })).rejects.toThrow('persist failed')
+    expect(requestDeposits).not.toHaveBeenCalled()
+    error.mockRestore()
+  })
+
+  it('a controller built without requestDeposits never fires (tests stay off the network)', async () => {
+    const { deps } = makeDeps()
+    const controller = createVoiceSessionController(deps)
+    await controller.startSession({ anchorEdgeId: null, boardSnapshot: emptySnapshot })
+    await expect(controller.endSession({ endReason: 'user_closed' })).resolves.toBeUndefined()
+  })
+
   it('requireSession throws on recordUtterance / endSession with no active session', async () => {
     const { deps } = makeDeps()
     const controller = createVoiceSessionController(deps)
