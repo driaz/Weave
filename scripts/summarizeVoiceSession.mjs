@@ -28,8 +28,8 @@
 //       with no active generation. QA sessions never reach the loop (no Opus
 //       calls spent on them) and the end-of-run coverage line counts real
 //       sessions. Valid only with --all. Skip-by-default and no-retry are
-//       unchanged; a real session with no utterances is logged FAILED before
-//       any Opus call, on this run and every rerun.
+//       unchanged; a real session with no utterances is logged as skipped
+//       (not FAILED) before any Opus call, and does not fail the run.
 //
 //   node scripts/summarizeVoiceSession.mjs --register-prompt
 //       Inserts (version, body) of the current prompt file into
@@ -52,7 +52,11 @@
 
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { backfillCoverageQuery, backfillSessionsQuery } from './lib/backfillSessions.mjs'
+import {
+  backfillCoverageQuery,
+  backfillSessionsQuery,
+  classifyBackfillError,
+} from './lib/backfillSessions.mjs'
 import {
   assembleTranscript,
   computePromptVersion,
@@ -371,8 +375,13 @@ for (const id of sessionIds) {
     else written++
     console.log(`${id}  ${result.outcome}  deposits=${result.deposits}  ${formatUsage(result.usage)}`)
   } catch (err) {
-    failed++
-    console.log(`${id}  FAILED — ${err.message.split('\n')[0]}`)
+    if (classifyBackfillError(err, { realOnly: REAL_ONLY }) === 'skipped') {
+      skipped++
+      console.log(`${id}  skipped (no utterances)  deposits=0  tokens n/a`)
+    } else {
+      failed++
+      console.log(`${id}  FAILED — ${err.message.split('\n')[0]}`)
+    }
   }
 }
 
