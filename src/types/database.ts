@@ -47,6 +47,7 @@ export type Database = {
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -67,7 +68,7 @@ export type Database = {
         Row: {
           board_id: string
           created_at: string
-          data: Json
+          data: NonNullable<Json>
           id: string
           mode: string | null
           relationship_label: string | null
@@ -76,10 +77,11 @@ export type Database = {
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           board_id: string
           created_at?: string
-          data?: Json
+          data?: NonNullable<Json>
           id?: string
           mode?: string | null
           relationship_label?: string | null
@@ -91,7 +93,7 @@ export type Database = {
         Update: {
           board_id?: string
           created_at?: string
-          data?: Json
+          data?: NonNullable<Json>
           id?: string
           mode?: string | null
           relationship_label?: string | null
@@ -129,33 +131,35 @@ export type Database = {
           backed_up_at: string
           board_id: string | null
           edge_id: string
-          row_data: Json
+          row_data: NonNullable<Json>
         }
+        ComputedFields: never
         Insert: {
           backed_up_at?: string
           board_id?: string | null
           edge_id: string
-          row_data: Json
+          row_data: NonNullable<Json>
         }
         Update: {
           backed_up_at?: string
           board_id?: string | null
           edge_id?: string
-          row_data?: Json
+          row_data?: NonNullable<Json>
         }
         Relationships: []
       }
       node_processing_log: {
         Row: {
-          detail: Json
+          detail: NonNullable<Json>
           id: string
           node_id: string | null
           outcome: string | null
           phase: string
           ts: string
         }
+        ComputedFields: never
         Insert: {
-          detail?: Json
+          detail?: NonNullable<Json>
           id?: string
           node_id?: string | null
           outcome?: string | null
@@ -163,7 +167,7 @@ export type Database = {
           ts?: string
         }
         Update: {
-          detail?: Json
+          detail?: NonNullable<Json>
           id?: string
           node_id?: string | null
           outcome?: string | null
@@ -185,7 +189,7 @@ export type Database = {
           board_id: string
           card_type: string
           created_at: string
-          data: Json
+          data: NonNullable<Json>
           description: string | null
           id: string
           image_url: string | null
@@ -199,11 +203,12 @@ export type Database = {
           url: string | null
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           board_id: string
           card_type: string
           created_at?: string
-          data?: Json
+          data?: NonNullable<Json>
           description?: string | null
           id?: string
           image_url?: string | null
@@ -221,7 +226,7 @@ export type Database = {
           board_id?: string
           card_type?: string
           created_at?: string
-          data?: Json
+          data?: NonNullable<Json>
           description?: string | null
           id?: string
           image_url?: string | null
@@ -251,6 +256,7 @@ export type Database = {
           created_at: string
           version: string
         }
+        ComputedFields: never
         Insert: {
           body: string
           created_at?: string
@@ -262,6 +268,54 @@ export type Database = {
           version?: string
         }
         Relationships: []
+      }
+      voice_session_deposit_runs: {
+        Row: {
+          created_at: string
+          detail: NonNullable<Json>
+          fired_by: string
+          generation: number | null
+          id: string
+          model: string | null
+          outcome: string
+          prompt_version: string | null
+          row_count: number | null
+          session_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          created_at?: string
+          detail?: NonNullable<Json>
+          fired_by: string
+          generation?: number | null
+          id?: string
+          model?: string | null
+          outcome: string
+          prompt_version?: string | null
+          row_count?: number | null
+          session_id: string
+        }
+        Update: {
+          created_at?: string
+          detail?: NonNullable<Json>
+          fired_by?: string
+          generation?: number | null
+          id?: string
+          model?: string | null
+          outcome?: string
+          prompt_version?: string | null
+          row_count?: number | null
+          session_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "voice_session_deposit_runs_session_id_fkey"
+            columns: ["session_id"]
+            isOneToOne: false
+            referencedRelation: "voice_sessions"
+            referencedColumns: ["id"]
+          },
+        ]
       }
       voice_session_deposits: {
         Row: {
@@ -278,6 +332,7 @@ export type Database = {
           superseded_at: string | null
           type: string
         }
+        ComputedFields: never
         Insert: {
           body: string
           created_at?: string
@@ -326,23 +381,24 @@ export type Database = {
       voice_sessions: {
         Row: {
           anchor_edge_id: string | null
-          board_snapshot: Json
+          board_snapshot: NonNullable<Json>
           end_reason: string | null
           ended_at: string | null
           id: string
-          processing_log: Json
+          processing_log: NonNullable<Json>
           session_kind: string
           started_at: string
           summary: string | null
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           anchor_edge_id?: string | null
-          board_snapshot?: Json
+          board_snapshot?: NonNullable<Json>
           end_reason?: string | null
           ended_at?: string | null
           id?: string
-          processing_log?: Json
+          processing_log?: NonNullable<Json>
           session_kind?: string
           started_at?: string
           summary?: string | null
@@ -350,11 +406,11 @@ export type Database = {
         }
         Update: {
           anchor_edge_id?: string | null
-          board_snapshot?: Json
+          board_snapshot?: NonNullable<Json>
           end_reason?: string | null
           ended_at?: string | null
           id?: string
-          processing_log?: Json
+          processing_log?: NonNullable<Json>
           session_kind?: string
           started_at?: string
           summary?: string | null
@@ -382,6 +438,7 @@ export type Database = {
           user_id: string
           utterance_index: number
         }
+        ComputedFields: never
         Insert: {
           embedding?: unknown
           ended_at: string
@@ -427,6 +484,7 @@ export type Database = {
           node_lo: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           board_id: string
           content_summary?: string | null
@@ -466,6 +524,7 @@ export type Database = {
           node_type: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           archived_at?: string | null
           board_id: string
@@ -505,6 +564,7 @@ export type Database = {
           user_id: string
           voice_session_id: string | null
         }
+        ComputedFields: never
         Insert: {
           board_id: string
           duration_ms?: number | null
@@ -538,6 +598,7 @@ export type Database = {
           snapshot_id: string
           user_id: string | null
         }
+        ComputedFields: never
         Insert: {
           cluster_id: string
           embedding: string
@@ -574,6 +635,7 @@ export type Database = {
           trigger_reason: string
           user_id: string | null
         }
+        ComputedFields: never
         Insert: {
           board_ids: string[]
           bridges?: Json | null
@@ -619,6 +681,7 @@ export type Database = {
           superseded_at: string | null
           type: string | null
         }
+        ComputedFields: never
         Insert: {
           body?: string | null
           created_at?: string | null
@@ -679,6 +742,7 @@ export type Database = {
           superseded_at: string | null
           type: string | null
         }
+        ComputedFields: never
         Relationships: [
           {
             foreignKeyName: "voice_session_deposits_prompt_version_fkey"
@@ -729,11 +793,11 @@ export type Database = {
         }
         Returns: {
           anchor_edge_id: string | null
-          board_snapshot: Json
+          board_snapshot: NonNullable<Json>
           end_reason: string | null
           ended_at: string | null
           id: string
-          processing_log: Json
+          processing_log: NonNullable<Json>
           session_kind: string
           started_at: string
           summary: string | null
@@ -755,11 +819,11 @@ export type Database = {
         }
         Returns: {
           anchor_edge_id: string | null
-          board_snapshot: Json
+          board_snapshot: NonNullable<Json>
           end_reason: string | null
           ended_at: string | null
           id: string
-          processing_log: Json
+          processing_log: NonNullable<Json>
           session_kind: string
           started_at: string
           summary: string | null
@@ -771,6 +835,16 @@ export type Database = {
           isOneToOne: true
           isSetofReturn: false
         }
+      }
+      insert_voice_session_deposits: {
+        Args: {
+          p_model: string
+          p_prompt_version: string
+          p_regenerate?: boolean
+          p_rows: Json
+          p_session_id: string
+        }
+        Returns: number
       }
       match_retrieval_context: {
         Args: {
@@ -803,6 +877,15 @@ export type Database = {
       replace_board_contents: {
         Args: { p_board_id: string; p_edges: Json; p_nodes: Json }
         Returns: Json
+      }
+      voice_sessions_needing_deposits: {
+        Args: {
+          p_ended_before?: string
+          p_limit?: number
+          p_max_failures?: number
+          p_stale_after?: string
+        }
+        Returns: string[]
       }
     }
     Enums: {
