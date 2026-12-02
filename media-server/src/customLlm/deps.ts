@@ -51,7 +51,8 @@ export function createMemoryStore(ttlMs = 30 * 60 * 1000, maxEntries = 500): Mem
  * real_voice_session_deposits under RLS and so sees one user's rows; the
  * service-role client sees everyone's, so the owner filter is applied here.
  * Cached per board (the rows carry 3072-dim embeddings; loading them per turn
- * would cost more than the turn).
+ * would cost more than the turn). Past the TTL the cached rows keep being
+ * served while one reload runs behind them, so no turn waits on a reload.
  */
 export function supabaseDepositLoader(
   client: SupabaseClient,
@@ -88,14 +89,35 @@ export function supabaseDepositLoader(
     return rows
   }
 
+  function start(boardId: string): Promise<DepositRow[]> {
+    const rows = load(boardId)
+    rows.then(
+      () => {
+        cache = { boardId, rows, expiresAt: Date.now() + ttlMs }
+      },
+      () => {}, // A failed load is not cached; what was there before stays.
+    )
+    return rows
+  }
+  let refreshing = false
+
   return (boardId) => {
-    if (cache && cache.boardId === boardId && cache.expiresAt > Date.now()) return cache.rows
-    const entry = { boardId, rows: load(boardId), expiresAt: Date.now() + ttlMs }
-    cache = entry
-    // A failed load is not cached; the next turn tries again.
-    entry.rows.catch(() => {
-      if (cache === entry) cache = null
-    })
-    return entry.rows
+    if (!cache || cache.boardId !== boardId) {
+      cache = { boardId, rows: start(boardId), expiresAt: Date.now() + ttlMs }
+      const entry = cache
+      entry.rows.catch(() => {
+        if (cache === entry) cache = null
+      })
+      return entry.rows
+    }
+    if (cache.expiresAt <= Date.now() && !refreshing) {
+      refreshing = true
+      start(boardId)
+        .catch(() => {})
+        .finally(() => {
+          refreshing = false
+        })
+    }
+    return cache.rows
   }
 }

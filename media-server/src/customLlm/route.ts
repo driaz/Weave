@@ -40,7 +40,8 @@ export interface MemoryStore {
 }
 
 export interface CustomLlmDeps {
-  getEnv: () => { enabled?: string; key?: string; boardId?: string }
+  /** `fast` = '1' asks for Opus fast mode (same model, faster output, premium price). */
+  getEnv: () => { enabled?: string; key?: string; boardId?: string; fast?: string }
   /** Null when the prompt files could not be read: the route answers 503. */
   prompts: VoicePrompts | null
   embedQuery: (text: string, signal: AbortSignal) => Promise<number[]>
@@ -184,20 +185,24 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
 
     // --- Opus --------------------------------------------------------------
     const opening = !history.some((m) => m.role === 'assistant')
+    const request = {
+      model: CUSTOM_LLM_MODEL,
+      max_tokens: CUSTOM_LLM_MAX_TOKENS,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'low' },
+      system: buildSystem(prompts, { opening, sessionContext, volatile: plan.volatile }),
+      messages: history,
+      stream: true,
+    }
+    let fast = env.fast === '1'
     let upstream: Response
     try {
-      upstream = await deps.callAnthropic(
-        {
-          model: CUSTOM_LLM_MODEL,
-          max_tokens: CUSTOM_LLM_MAX_TOKENS,
-          thinking: { type: 'adaptive' },
-          output_config: { effort: 'low' },
-          system: buildSystem(prompts, { opening, sessionContext, volatile: plan.volatile }),
-          messages: history,
-          stream: true,
-        },
-        abort.signal,
-      )
+      upstream = await deps.callAnthropic(fast ? { ...request, speed: 'fast' } : request, abort.signal)
+      // Fast mode has its own rate limit: on a 429, answer at standard speed.
+      if (fast && upstream.status === 429) {
+        fast = false
+        upstream = await deps.callAnthropic(request, abort.signal)
+      }
     } catch (err) {
       if (abort.signal.aborted) return reply
       req.log.error({ event: 'custom_llm.error', phase: 'anthropic.fetch', err: String(err) }, 'custom_llm.error')
@@ -248,6 +253,7 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
       {
         event: 'custom_llm.turn',
         outcome,
+        fast,
         boardId,
         turn: userTexts.length,
         opening,

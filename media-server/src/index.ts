@@ -399,6 +399,7 @@ const customLlmEnv = () => ({
   enabled: process.env.CUSTOM_LLM_ENABLED,
   key: process.env.CUSTOM_LLM_KEY,
   boardId: process.env.CUSTOM_LLM_BOARD_ID,
+  fast: process.env.CUSTOM_LLM_FAST,
 })
 const voicePrompts = loadVoicePrompts()
 const loadDeposits = supabaseDepositLoader(admin)
@@ -423,7 +424,7 @@ registerCustomLlmRoute(app, {
 })
 if (customLlmEnv().enabled === '1') {
   const { boardId } = customLlmEnv()
-  app.log.info({ event: 'custom_llm.config', boardId: boardId ?? null, prompts: voicePrompts !== null }, 'custom llm enabled')
+  app.log.info({ event: 'custom_llm.config', boardId: boardId ?? null, fast: customLlmEnv().fast === '1', prompts: voicePrompts !== null }, 'custom llm enabled')
   // Warm the deposit corpus so the first turn of a call does not pay for it.
   if (boardId) {
     loadDeposits(boardId, new AbortController().signal)
