@@ -49,7 +49,7 @@ export interface AgentRecallDeps {
 class RecallTimeout extends Error {}
 
 /** Run `fn` with an abort signal; reject with RecallTimeout after `ms` even if `fn` ignores the signal. */
-async function withTimeout<T>(ms: number, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+export async function withTimeout<T>(ms: number, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController()
   let timer: NodeJS.Timeout | undefined
   const timedOut = new Promise<never>((_resolve, reject) => {
