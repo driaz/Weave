@@ -335,6 +335,26 @@ describe('POST /v1/chat/completions', () => {
     }
   })
 
+  it('asks for fast mode only when the flag is set, and falls back to standard speed on a 429', async () => {
+    const messages = [{ role: 'user', content: 'hi' }]
+    const off = build()
+    await post(off.app, messages)
+    expect(sentBody(off.deps)).not.toHaveProperty('speed')
+
+    const on = build({}, { fast: '1' })
+    await post(on.app, messages)
+    expect(sentBody(on.deps).speed).toBe('fast')
+    expect(on.deps.callAnthropic).toHaveBeenCalledOnce()
+
+    const limited = build({}, { fast: '1' })
+    limited.deps.callAnthropic.mockResolvedValueOnce(new Response('{}', { status: 429 }))
+    const res = await post(limited.app, messages)
+    expect(res.statusCode).toBe(200)
+    expect(frames(res.body).at(-1)).toBe('[DONE]')
+    expect(sentBody(limited.deps, 0).speed).toBe('fast')
+    expect(sentBody(limited.deps, 1)).not.toHaveProperty('speed')
+  })
+
   it('is 502 when Anthropic refuses the request or cannot be reached', async () => {
     const refused = build({ callAnthropic: vi.fn(async () => new Response('{"error":"bad"}', { status: 400 })) })
     expect((await post(refused.app, [{ role: 'user', content: 'hi' }])).statusCode).toBe(502)
@@ -450,6 +470,22 @@ describe('supabaseDepositLoader', () => {
     ])
     await load(BOARD, signal)
     expect(calls).toHaveLength(3)
+  })
+
+  it('serves the cached rows past the TTL while one reload runs behind them', async () => {
+    const tables = {
+      boards: { data: { user_id: 'u1' } },
+      voice_sessions: { data: [{ id: 's1' }] },
+      real_voice_session_deposits: { data: [{ id: 'd1', body: 'old', embedding: [1] }] },
+    }
+    const { client, calls } = fakeClient(tables)
+    const load = supabaseDepositLoader(client, 0)
+    expect((await load(BOARD, signal))[0]?.body).toBe('old')
+    tables.real_voice_session_deposits.data = [{ id: 'd1', body: 'new', embedding: [1] }]
+    // Expired: this call still answers from the cache and starts a reload.
+    expect((await load(BOARD, signal))[0]?.body).toBe('old')
+    await vi.waitFor(async () => expect((await load(BOARD, signal))[0]?.body).toBe('new'))
+    expect(calls.length).toBeGreaterThanOrEqual(6)
   })
 
   it('throws on a read error and does not cache the failure', async () => {
