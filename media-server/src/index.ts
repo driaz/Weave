@@ -26,6 +26,8 @@ import { supabaseDepositStore } from './deposits/depositStore.js'
 import { createDepositGenerator } from './deposits/generateDeposits.js'
 import { depositsEnabled, registerVoiceDepositsRoute } from './deposits/depositsRoute.js'
 import { createDepositSweep } from './deposits/depositsSweep.js'
+import { registerCustomLlmRoute } from './customLlm/route.js'
+import { createMemoryStore, loadVoicePrompts, supabaseDepositLoader } from './customLlm/deps.js'
 
 const PORT = Number(process.env.PORT ?? 3000)
 
@@ -390,6 +392,45 @@ registerAgentRecallRoute(app, {
   embedQuery: embedQueryText,
   ...supabaseRecallReads(admin),
 })
+
+// ElevenLabs Agents custom-LLM spike (off unless CUSTOM_LLM_ENABLED=1). Its
+// own route: the voice path above (/api/claude, /api/tts-stream) is untouched.
+const customLlmEnv = () => ({
+  enabled: process.env.CUSTOM_LLM_ENABLED,
+  key: process.env.CUSTOM_LLM_KEY,
+  boardId: process.env.CUSTOM_LLM_BOARD_ID,
+})
+const voicePrompts = loadVoicePrompts()
+const loadDeposits = supabaseDepositLoader(admin)
+registerCustomLlmRoute(app, {
+  getEnv: customLlmEnv,
+  prompts: voicePrompts,
+  embedQuery: embedQueryText,
+  matchNodes: supabaseRecallReads(admin).matchNodes,
+  loadDeposits,
+  callAnthropic: (body, signal) =>
+    fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'x-api-key': ANTHROPIC_API_KEY,
+        'anthropic-version': '2023-06-01',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal,
+    }),
+  memory: createMemoryStore(),
+})
+if (customLlmEnv().enabled === '1') {
+  const { boardId } = customLlmEnv()
+  app.log.info({ event: 'custom_llm.config', boardId: boardId ?? null, prompts: voicePrompts !== null }, 'custom llm enabled')
+  // Warm the deposit corpus so the first turn of a call does not pay for it.
+  if (boardId) {
+    loadDeposits(boardId, new AbortController().signal)
+      .then((rows) => app.log.info({ event: 'custom_llm.deposits_warmed', rows: rows.length }, 'custom llm deposits warmed'))
+      .catch((err: unknown) => app.log.warn({ event: 'custom_llm.deposits_failed', err: String(err) }, 'custom llm deposits failed'))
+  }
+}
 
 // Voice-session deposits: generated when a session ends (POST from the
 // client) with a periodic sweep as the backstop. DEPOSITS_AUTO_ENABLED is
