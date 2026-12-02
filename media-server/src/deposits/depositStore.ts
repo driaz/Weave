@@ -12,8 +12,13 @@ import type { DepositDeps, DepositRun, DepositSession } from './generateDeposits
 const UTTERANCE_PAGE = 1000
 
 // Sweep selection (voice_sessions_needing_deposits, migration 045).
-/** A session-end fire waits ~20s then runs for a minute or two; the sweep stays out of its way. */
-export const SWEEP_ENDED_BEFORE = '5 minutes'
+/**
+ * How long after ended_at a session becomes a sweep candidate. Long enough
+ * for a last utterance to land and for a session-end fire (20 s settle, then
+ * ~45 s of work) to finish first, so the two rarely pay for the same draw;
+ * short, because the sweep is the path that has to work.
+ */
+export const SWEEP_ENDED_BEFORE = '2 minutes'
 /** Never-ended sessions qualify only once long silent — there is no client idle timeout. */
 export const SWEEP_STALE_AFTER = '6 hours'
 /** Failed attempts per session before the sweep stops trying (the script still can). */

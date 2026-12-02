@@ -124,17 +124,20 @@ its logic through `src/deposits/core.mjs`: read transcript → one model call
 → parse → embed each row → one insert transaction
 (`insert_voice_session_deposits`, migration 045).
 
-- **Fire:** the client POSTs `/api/voice-deposits` `{ session_id }` with the
-  user's JWT after `endSession()` persists. The server checks the session
+- **Fire (a head start):** the client POSTs `/api/voice-deposits`
+  `{ session_id }` with the user's JWT after `endSession()` persists. The server checks the session
   belongs to the caller and has ended, answers 202, waits 20s for a last
   utterance to land, then generates in the background.
-- **Sweep:** every 10 minutes (first pass 1 minute after boot) the server asks
-  `voice_sessions_needing_deposits` for real sessions that ended over 5
+- **Sweep:** every 2 minutes (first pass 1 minute after boot) the server asks
+  `voice_sessions_needing_deposits` for real sessions that ended over 2
   minutes ago — or never ended and have been silent for 6 hours — with at
   least one utterance and no active generation, and attempts up to 5, one at
-  a time. This is what recovers a lost fire: a closed tab, a restart mid-job,
-  a failed model call. A session stops being retried after 3 failed attempts;
-  run the script for it by hand.
+  a time. This is the path the feature depends on: deposits land within about
+  2 to 5 minutes of a session ending whether or not the fire arrived. The
+  fire is only sent after the end-of-session save returns, so closing the
+  browser right after ending a session loses it (seen on the first prod
+  session); a restart mid-job or a failed model call loses it too. A session
+  stops being retried after 3 failed attempts; run the script for it by hand.
 - **Never twice:** the insert function skips, under a per-session lock, when
   an active generation exists. The server never regenerates.
 - **Not failures:** QA sessions, sessions with no utterances and sessions

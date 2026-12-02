@@ -1,15 +1,24 @@
 import type { DepositLog, DepositTrigger } from './generateDeposits.js'
 
-// The backstop for the session-end fire. A fire can be lost — the tab closed
-// during teardown, the machine restarted mid-job, the model call or the
-// parser failed — and a session can end without ever calling endSession().
-// Every tick asks the database which real sessions still have no active
-// generation and attempts them, oldest first, one at a time.
+// The path the feature depends on. Every tick asks the database which real
+// sessions still have no active generation and attempts them, oldest first,
+// one at a time.
+//
+// The client's session-end fire is a head start, not a guarantee: it is only
+// sent once end_voice_session returns, so closing the browser a second or two
+// after ending a session loses it, and nothing on the server or in the
+// database records that (first prod session, 2026-12-01: fire never arrived,
+// the sweep wrote the deposits 10 minutes later). A fire can also be lost to
+// a restart mid-job or a failed model call, and a session can end without
+// ever calling endSession(). So the cadence here is what bounds how stale
+// cross-session memory can be: a session is picked up within
+// SWEEP_ENDED_BEFORE + SWEEP_INTERVAL_MS of ending.
 //
 // It is an in-process timer, so it only runs while a machine is up:
 // fly.toml keeps one running (min_machines_running = 1).
 
-export const SWEEP_INTERVAL_MS = 10 * 60 * 1000
+/** One cheap RPC per tick when there is nothing to do. */
+export const SWEEP_INTERVAL_MS = 2 * 60 * 1000
 /** First tick shortly after boot, so a job killed by a deploy is retried soon. */
 export const SWEEP_FIRST_TICK_MS = 60 * 1000
 /** Sessions per tick. Bounds model spend if something goes wrong. */
@@ -45,7 +54,8 @@ export function createDepositSweep(deps: DepositSweepDeps): DepositSweep {
   let timers: NodeJS.Timeout[] = []
 
   async function tick(): Promise<void> {
-    // A pass can outlast the interval (five model calls); never overlap.
+    // A pass usually outlasts the interval (one model call is ~45 s, a full
+    // batch several minutes); never overlap.
     if (running || !deps.isEnabled()) return
     running = true
     try {

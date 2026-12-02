@@ -14,7 +14,12 @@ import {
   registerVoiceDepositsRoute,
   type VoiceDepositsRouteDeps,
 } from '../deposits/depositsRoute'
-import { createDepositSweep, SWEEP_BATCH } from '../deposits/depositsSweep'
+import {
+  createDepositSweep,
+  SWEEP_BATCH,
+  SWEEP_FIRST_TICK_MS,
+  SWEEP_INTERVAL_MS,
+} from '../deposits/depositsSweep'
 import {
   supabaseDepositStore,
   SWEEP_ENDED_BEFORE,
@@ -476,6 +481,41 @@ describe('deposits sweep', () => {
       expect.objectContaining({ event: 'deposits.sweep_failed', error: 'rpc down' }),
       expect.any(String),
     )
+  })
+})
+
+describe('deposits sweep cadence', () => {
+  it('picks a session up within a few minutes of it ending', () => {
+    // The sweep is the path the feature depends on; these two bound how long
+    // a session can wait: margin + one interval.
+    expect(SWEEP_ENDED_BEFORE).toBe('2 minutes')
+    expect(SWEEP_INTERVAL_MS).toBe(2 * 60 * 1000)
+    // The margin still clears a session-end fire: 20 s settle + ~45 s of work.
+    expect(2 * 60 * 1000).toBeGreaterThan(DEPOSITS_SETTLE_MS + 60_000)
+  })
+
+  it('start() runs a first pass soon after boot, then one per interval, until stopped', async () => {
+    vi.useFakeTimers()
+    try {
+      const { deps, sweep } = buildSweep({ listCandidates: vi.fn(async () => []) })
+      sweep.start()
+      expect(deps.listCandidates).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(SWEEP_FIRST_TICK_MS)
+      expect(deps.listCandidates).toHaveBeenCalledTimes(1)
+
+      await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS - SWEEP_FIRST_TICK_MS)
+      expect(deps.listCandidates).toHaveBeenCalledTimes(2)
+
+      await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS)
+      expect(deps.listCandidates).toHaveBeenCalledTimes(3)
+
+      sweep.stop()
+      await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS * 3)
+      expect(deps.listCandidates).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
