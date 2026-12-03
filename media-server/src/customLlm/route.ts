@@ -40,8 +40,11 @@ export interface MemoryStore {
 }
 
 export interface CustomLlmDeps {
-  /** `fast` = '1' asks for Opus fast mode (same model, faster output, premium price). */
-  getEnv: () => { enabled?: string; key?: string; boardId?: string; fast?: string }
+  /**
+   * `fast` = '1' asks for Opus fast mode (same model, faster output, premium price).
+   * `promptCache` = '1' moves the working-memory block behind the history so the history caches.
+   */
+  getEnv: () => { enabled?: string; key?: string; boardId?: string; fast?: string; promptCache?: string }
   /** Null when the prompt files could not be read: the route answers 503. */
   prompts: VoicePrompts | null
   embedQuery: (text: string, signal: AbortSignal) => Promise<number[]>
@@ -115,6 +118,34 @@ export function buildSystem(
   return system
 }
 
+const EPHEMERAL = { type: 'ephemeral' }
+
+/**
+ * The cache-friendly layout (CUSTOM_LLM_PROMPT_CACHE=1). A cache hit needs
+ * the request to be byte-identical from its start, and in buildSystem's
+ * layout the working-memory block changes every turn ahead of the history,
+ * so the history never caches. Here the order is: stable system blocks →
+ * history up to the previous turn (breakpoint on its last message) →
+ * working-memory block → latest user message. The block rides in the latest
+ * user turn because nothing but a user turn can follow an assistant message.
+ * Every message is sent as a text block so a turn renders the same whether
+ * or not it carries the breakpoint.
+ */
+export function buildCachedPrompt(
+  prompts: VoicePrompts,
+  opts: { opening: boolean; sessionContext: string; volatile: string; history: TurnMessage[] },
+): { system: Record<string, unknown>[]; messages: Record<string, unknown>[] } {
+  const system = buildSystem(prompts, { ...opts, volatile: '' })
+  const lastPrior = opts.history.length - 2
+  const messages = opts.history.map((m, i) => {
+    const block: Record<string, unknown> = { type: 'text', text: m.content }
+    if (i === lastPrior) block.cache_control = EPHEMERAL
+    const memory = i === opts.history.length - 1 ? opts.volatile.trim() : ''
+    return { role: m.role, content: memory ? [{ type: 'text', text: memory }, block] : [block] }
+  })
+  return { system, messages }
+}
+
 /**
  * POST /v1/chat/completions. 404 unless CUSTOM_LLM_ENABLED=1; 401 without the
  * shared secret in X-Weave-LLM-Key or as a bearer token.
@@ -185,13 +216,15 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
 
     // --- Opus --------------------------------------------------------------
     const opening = !history.some((m) => m.role === 'assistant')
+    const promptCache = env.promptCache === '1'
     const request = {
       model: CUSTOM_LLM_MODEL,
       max_tokens: CUSTOM_LLM_MAX_TOKENS,
       thinking: { type: 'adaptive' },
       output_config: { effort: 'low' },
-      system: buildSystem(prompts, { opening, sessionContext, volatile: plan.volatile }),
-      messages: history,
+      ...(promptCache
+        ? buildCachedPrompt(prompts, { opening, sessionContext, volatile: plan.volatile, history })
+        : { system: buildSystem(prompts, { opening, sessionContext, volatile: plan.volatile }), messages: history }),
       stream: true,
     }
     let fast = env.fast === '1'
@@ -265,6 +298,7 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
         event: 'custom_llm.turn',
         outcome,
         fast,
+        promptCache,
         boardId,
         turn: userTexts.length,
         opening,

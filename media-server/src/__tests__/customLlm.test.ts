@@ -8,6 +8,7 @@ import { translateStream, type StreamSummary } from '../customLlm/openaiStream'
 import * as server from '../customLlm/retrieval'
 import {
   CUSTOM_LLM_MODEL,
+  buildCachedPrompt,
   buildSystem,
   memoryKey,
   readMessages,
@@ -369,6 +370,84 @@ describe('POST /v1/chat/completions', () => {
     expect(parsed.at(-1)).toBe('[DONE]')
     expect(parsed.at(-2)).toContain('"finish_reason":"stop"')
     expect(parsed.join('')).toContain('Hello')
+  })
+
+  describe('with CUSTOM_LLM_PROMPT_CACHE=1', () => {
+    type Block = { type: string; text: string; cache_control?: unknown }
+    type CachedSent = { system: Block[]; messages: { role: string; content: Block[] }[] }
+    const cached = (deps: { callAnthropic: ReturnType<typeof vi.fn> }, call = 0) => deps.callAnthropic.mock.calls[call]?.[0] as CachedSent
+    const turn1 = [
+      { role: 'system', content: 'Edge: restraint as nerve.' },
+      { role: 'assistant', content: 'Opening line.' },
+      { role: 'user', content: 'Tell me about courage.' },
+    ]
+
+    it('orders the request system → prior history → working memory → latest user message', async () => {
+      const { app, deps } = build({}, { promptCache: '1' })
+      await post(app, turn1)
+      const sent = cached(deps)
+      // The system prompt is the two stable blocks only: nothing in it changes between turns.
+      expect(sent.system).toEqual([
+        { type: 'text', text: 'ROLE\n\n---\n\n', cache_control: { type: 'ephemeral' } },
+        { type: 'text', text: 'FOLLOWUP\n\n---\n\nSESSION CONTEXT\n\nEdge: restraint as nerve.', cache_control: { type: 'ephemeral' } },
+      ])
+      expect(sent.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user'])
+      expect(sent.messages[0]?.content).toEqual([{ type: 'text', text: 'Begin.' }])
+      // The second breakpoint closes the prior history.
+      expect(sent.messages[1]?.content).toEqual([{ type: 'text', text: 'Opening line.', cache_control: { type: 'ephemeral' } }])
+      // The working-memory block sits in the latest turn, ahead of what the user said, unmarked.
+      const latest = sent.messages[2]?.content ?? []
+      expect(latest).toHaveLength(2)
+      expect(latest[0]?.text.startsWith('---\n\nRELATED MATERIAL')).toBe(true)
+      expect(latest[0]?.text).toContain('courage expanding or shrinking')
+      expect(latest[1]).toEqual({ type: 'text', text: 'Tell me about courage.' })
+      expect(latest.some((b) => b.cache_control)).toBe(false)
+    })
+
+    it('sends the same model, retrieval and memory as the default layout: only the position moves', async () => {
+      const on = build({}, { promptCache: '1' })
+      const off = build()
+      await post(on.app, turn1)
+      await post(off.app, turn1)
+      const rest = (sent: Sent) => Object.fromEntries(Object.entries(sent).filter(([k]) => k !== 'system' && k !== 'messages'))
+      expect(rest(sentBody(on.deps))).toEqual(rest(sentBody(off.deps)))
+      expect(on.deps.matchNodes.mock.calls).toEqual(off.deps.matchNodes.mock.calls)
+      expect(cached(on.deps).messages[2]?.content[0]?.text).toBe(sentBody(off.deps).system[2]?.text.trim())
+    })
+
+    it('re-sends everything up to the previous breakpoint byte for byte on the next turn', async () => {
+      const { app, deps } = build({}, { promptCache: '1' })
+      await post(app, turn1)
+      deps.embedQuery.mockResolvedValueOnce([0, 1])
+      await post(app, [...turn1, { role: 'assistant', content: 'Reply.' }, { role: 'user', content: 'Second thought.' }])
+      const first = cached(deps, 0)
+      const second = cached(deps, 1)
+      // What a cache entry is keyed on: the content, with the breakpoint markers set aside.
+      const bare = (messages: CachedSent['messages']) => messages.map((m) => ({ role: m.role, content: m.content.map(({ type, text }) => ({ type, text })) }))
+      expect(second.system).toEqual(first.system)
+      expect(bare(second.messages.slice(0, 2))).toEqual(bare(first.messages.slice(0, 2)))
+      // Last turn's user message is history now: its words only, the memory block it carried is gone.
+      expect(second.messages[2]?.content).toEqual([{ type: 'text', text: 'Tell me about courage.' }])
+      // The breakpoint has moved to the end of the new prior history, and there is only one in the messages.
+      expect(second.messages[3]?.content).toEqual([{ type: 'text', text: 'Reply.', cache_control: { type: 'ephemeral' } }])
+      expect(second.messages.flatMap((m) => m.content).filter((b) => b.cache_control)).toHaveLength(1)
+      expect(second.messages[4]?.content[0]?.text).toContain('SURFACED THIS SESSION')
+      expect(second.messages[4]?.content[1]).toEqual({ type: 'text', text: 'Second thought.' })
+    })
+
+    it('has no history breakpoint and no memory block on the opening turn', () => {
+      const { system, messages } = buildCachedPrompt(PROMPTS, { opening: true, sessionContext: '', volatile: '', history: [{ role: 'user', content: 'Begin.' }] })
+      expect(system).toHaveLength(2)
+      expect(messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'Begin.' }] }])
+    })
+
+    it('logs the flag on the turn line', async () => {
+      const lines: Record<string, unknown>[] = []
+      const app = Fastify({ logger: { level: 'info', stream: { write: (line: string) => void lines.push(JSON.parse(line) as Record<string, unknown>) } } })
+      registerCustomLlmRoute(app, build({}, { promptCache: '1' }).deps)
+      await post(app, [{ role: 'user', content: 'hi' }])
+      expect(lines.find((l) => l.event === 'custom_llm.turn')).toMatchObject({ promptCache: true })
+    })
   })
 
   it('logs one custom_llm.turn line with the four timings', async () => {
