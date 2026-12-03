@@ -380,7 +380,11 @@ describe('POST /v1/chat/completions', () => {
     const turn = lines.filter((l) => l.event === 'custom_llm.turn')
     expect(turn).toHaveLength(1)
     expect(turn[0]).toMatchObject({ outcome: 'completed', turn: 1, relatedNodes: 2, admittedDeposits: 2, stopReason: 'end_turn', firstDeltaType: 'thinking_delta', retrievalFailures: [] })
-    for (const field of ['retrievalMs', 'firstDeltaMs', 'firstTokenMs', 'streamEndMs']) expect(turn[0]?.[field]).toEqual(expect.any(Number))
+    for (const field of ['retrievalMs', 'firstDeltaMs', 'firstTokenMs', 'streamEndMs', 'opusFirstDeltaMs', 'opusFirstTextMs']) expect(turn[0]?.[field]).toEqual(expect.any(Number))
+    // Time to first Opus token is counted from the Anthropic request, so it cannot exceed the from-received figure.
+    expect(turn[0]?.opusFirstTextMs as number).toBeLessThanOrEqual(turn[0]?.firstTokenMs as number)
+    // Total input = uncached 12 + cache read 900 + cache write 0.
+    expect(turn[0]).toMatchObject({ inputTokens: 912, cacheReadInputTokens: 900, cacheCreationInputTokens: 0 })
     expect(turn[0]?.usage).toMatchObject({ cache_read_input_tokens: 900 })
     expect(typeof turn[0]?.reqId).toBe('string')
   })

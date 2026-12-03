@@ -196,11 +196,13 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
     }
     let fast = env.fast === '1'
     let upstream: Response
+    let sentAt = Date.now()
     try {
       upstream = await deps.callAnthropic(fast ? { ...request, speed: 'fast' } : request, abort.signal)
       // Fast mode has its own rate limit: on a 429, answer at standard speed.
       if (fast && upstream.status === 429) {
         fast = false
+        sentAt = Date.now()
         upstream = await deps.callAnthropic(request, abort.signal)
       }
     } catch (err) {
@@ -226,16 +228,20 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
     let firstDeltaMs: number | null = null
     let firstDeltaType: string | null = null
     let firstTokenMs: number | null = null
+    let opusFirstDeltaMs: number | null = null
+    let opusFirstTextMs: number | null = null
     let outcome: 'completed' | 'client_disconnected' | 'error' = 'completed'
     let streamError: string | undefined
     try {
       const frames = translateStream(upstream.body, meta, summary, {
         onFirstDelta: (type) => {
           firstDeltaMs = Date.now() - receivedAt
+          opusFirstDeltaMs = Date.now() - sentAt
           firstDeltaType = type
         },
         onFirstText: () => {
           firstTokenMs = Date.now() - receivedAt
+          opusFirstTextMs = Date.now() - sentAt
         },
       })
       for await (const frame of frames) reply.raw.write(frame)
@@ -249,6 +255,11 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
 
     // Milliseconds from request received. firstTokenMs is the first text
     // delta; firstDeltaMs can be earlier when thinking precedes the text.
+    // The opus* pair is measured from the Anthropic request being sent, so it
+    // leaves retrieval out: that is the part prompt caching can move.
+    const tokens = (field: string) => (typeof summary.usage[field] === 'number' ? (summary.usage[field] as number) : 0)
+    const cacheCreationInputTokens = tokens('cache_creation_input_tokens')
+    const cacheReadInputTokens = tokens('cache_read_input_tokens')
     req.log[outcome === 'error' ? 'error' : 'info'](
       {
         event: 'custom_llm.turn',
@@ -262,7 +273,13 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
         firstDeltaMs,
         firstDeltaType,
         firstTokenMs,
+        opusFirstDeltaMs,
+        opusFirstTextMs,
         streamEndMs: Date.now() - receivedAt,
+        // Total prompt size: Anthropic's input_tokens counts only the uncached part.
+        inputTokens: tokens('input_tokens') + cacheCreationInputTokens + cacheReadInputTokens,
+        cacheCreationInputTokens,
+        cacheReadInputTokens,
         retrievalFailures: failures,
         ...plan.counts,
         textChars: summary.textChars,
