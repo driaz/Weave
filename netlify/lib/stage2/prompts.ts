@@ -73,5 +73,8 @@ export const TITLE_PROMPT_TEMPLATE = `Below is a snapshot narrative. Find the ph
 `
 export const TITLE_MAX_TOKENS = 150
 export const TITLE_MAX_LENGTH = 64
-export const THEME_MAX_TOKENS = 1024
-export const NARRATIVE_MAX_TOKENS = 2048
+// Ceilings, not length targets: on a model that thinks, max_tokens caps the
+// thinking and the reply together, so the old 1024 / 2048 could be spent before
+// any reply text. Reply length is set by the prompts.
+export const THEME_MAX_TOKENS = 32000
+export const NARRATIVE_MAX_TOKENS = 32000

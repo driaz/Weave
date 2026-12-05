@@ -58,7 +58,8 @@ async function callClaude(userPrompt) {
     },
     body: JSON.stringify({
       model: CLAUDE_MODEL,
-      max_tokens: 2048,
+      // A ceiling: on a model that thinks, max_tokens caps thinking and reply together.
+      max_tokens: 16000,
       system: SYSTEM_PROMPT,
       messages: [{ role: 'user', content: userPrompt }],
     }),
@@ -68,7 +69,8 @@ async function callClaude(userPrompt) {
     return { text: null, error: `HTTP ${res.status}: ${body.slice(0, 200)}` }
   }
   const data = await res.json()
-  const text = data?.content?.[0]?.text
+  // Text blocks only: on a model that thinks, content[0] is a thinking block.
+  const text = (data?.content ?? []).filter((block) => block.type === 'text').map((block) => block.text).join('')
   if (!text) return { text: null, error: `Bad response: ${JSON.stringify(data).slice(0, 200)}` }
   return { text: text.trim(), error: null }
 }

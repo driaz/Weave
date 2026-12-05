@@ -16,7 +16,8 @@ echo "Latest snapshot: $SNAP_ID"
 echo "Extracting themes..."
 echo ""
 
-curl -s -X POST http://localhost:8888/api/extract-snapshot-themes \
+# A background function: the response is 202 with no body, and the result lands in the row.
+curl -s -o /dev/null -w 'HTTP %{http_code}\n' -X POST http://localhost:8888/api/extract-snapshot-themes \
   -H 'Content-Type: application/json' \
-  -d "{\"snapshot_id\":\"$SNAP_ID\"}" \
-  | node -e 'process.stdin.resume();let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.stringify(JSON.parse(d),null,2)))'
+  -d "{\"snapshot_id\":\"$SNAP_ID\"}"
+echo "Started. Read the row when it finishes: clusters[].theme_description and generation_metadata.theme_extraction_*."

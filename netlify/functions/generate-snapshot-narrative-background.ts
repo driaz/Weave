@@ -3,10 +3,15 @@
 // provenance (anchors, unclustered_attended, conversations, boards), and node
 // content for the unclustered entries and conversation endpoints; renders the
 // narrative-v2 user prompt; calls Claude once; writes `narrative` and a title.
+//
+// A background function (the -background filename): the caller gets 202 at once
+// and the function has 15 minutes. Nothing it returns reaches the caller, so a
+// failed call is written to the row as `narrative_error`.
 
 import { createClient } from '@supabase/supabase-js'
 import type { AnchorProvenance, BoardName, ClusterObj, Conversation, UnclusteredAttended } from '../lib/snapshot/types'
 import { callClaude } from '../lib/stage2/claude'
+import { STAGE2_DEADLINE_MS, TITLE_TIMEOUT_MS } from '../lib/stage2/limits'
 import { STAGE2_MODEL, TITLE_MODEL } from '../lib/stage2/models.mjs'
 import {
   NARRATIVE_MAX_TOKENS,
@@ -37,6 +42,11 @@ type StageOneMetadata = {
 function timer(): () => number {
   const start = performance.now()
   return () => Math.round(performance.now() - start)
+}
+
+function fail(status: number, error: string): Response {
+  console.error(`[Narrative] ${status}: ${error}`)
+  return Response.json({ error }, { status })
 }
 
 /** Everything the renderer needs, from the row's metadata plus a content map. */
@@ -86,12 +96,12 @@ export default async (req: Request) => {
   if (req.method !== 'POST') return Response.json({ error: 'Method not allowed' }, { status: 405 })
 
   const anthropicKey = process.env.ANTHROPIC_API_KEY
-  if (!anthropicKey) return Response.json({ error: 'ANTHROPIC_API_KEY not configured' }, { status: 500 })
+  if (!anthropicKey) return fail(500, 'ANTHROPIC_API_KEY not configured')
 
   const supabaseUrl = process.env.SUPABASE_URL
   const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY
   if (!supabaseUrl || !supabaseKey) {
-    return Response.json({ error: 'SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY not configured' }, { status: 500 })
+    return fail(500, 'SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY not configured')
   }
   const supabase = createClient(supabaseUrl, supabaseKey)
 
@@ -103,7 +113,7 @@ export default async (req: Request) => {
     } catch {
       // invalid JSON
     }
-    if (!snapshotId) return Response.json({ error: 'snapshot_id is required' }, { status: 400 })
+    if (!snapshotId) return fail(400, 'snapshot_id is required')
 
     // Step 1: the row
     const { data: snapshot, error: snapErr } = await supabase
@@ -111,14 +121,14 @@ export default async (req: Request) => {
       .select('id, clusters, generation_metadata')
       .eq('id', snapshotId)
       .single()
-    if (snapErr || !snapshot) return Response.json({ error: `Snapshot not found: ${snapshotId}` }, { status: 404 })
+    if (snapErr || !snapshot) return fail(404, `Snapshot not found: ${snapshotId}`)
 
     const clusters = snapshot.clusters as ClusterObj[] | null
-    if (!clusters || clusters.length === 0) return Response.json({ error: 'No themes to synthesize' }, { status: 400 })
+    if (!clusters || clusters.length === 0) return fail(400, 'No themes to synthesize')
 
     // The gate: narrative requires themes.
     const themed = clusters.filter((c) => c.theme_description && c.theme_description.trim().length > 0)
-    if (themed.length === 0) return Response.json({ error: 'No themes to synthesize' }, { status: 400 })
+    if (themed.length === 0) return fail(400, 'No themes to synthesize')
 
     const meta = (snapshot.generation_metadata as StageOneMetadata | null) ?? {}
     if (
@@ -129,10 +139,7 @@ export default async (req: Request) => {
       !Array.isArray(meta.node_set?.keys) ||
       typeof meta.node_set?.count !== 'number'
     ) {
-      return Response.json(
-        { error: 'Snapshot lacks v2 provenance (anchors, unclustered_attended, conversations, boards, node_set); regenerate it with the current stage 1' },
-        { status: 400 },
-      )
+      return fail(400, 'Snapshot lacks v2 provenance (anchors, unclustered_attended, conversations, boards, node_set); regenerate it with the current stage 1')
     }
     const v2 = {
       anchors: meta.anchors,
@@ -157,18 +164,27 @@ export default async (req: Request) => {
 
     // Step 4: call
     const tClaude = timer()
-    const result = await callClaude(anthropicKey, NARRATIVE_SYSTEM_PROMPT_V2, userPrompt, { maxTokens: NARRATIVE_MAX_TOKENS })
+    const result = await callClaude(anthropicKey, NARRATIVE_SYSTEM_PROMPT_V2, userPrompt, {
+      maxTokens: NARRATIVE_MAX_TOKENS,
+      signal: AbortSignal.timeout(STAGE2_DEADLINE_MS),
+    })
     const claudeTiming = tClaude()
     if (result.text === null) {
-      console.error(`[Narrative] Claude call failed: ${result.error}`)
-      return Response.json({ error: `Narrative generation failed: ${result.error}` }, { status: 500 })
+      // The row's narrative and title are left as they were; only the failure is recorded.
+      const narrativeError = { reason: result.error, model: STAGE2_MODEL, timing_ms: claudeTiming, at: new Date().toISOString() }
+      const { error: recordErr } = await supabase
+        .from('weave_profile_snapshots')
+        .update({ generation_metadata: { ...meta, narrative_error: narrativeError } })
+        .eq('id', snapshotId)
+      if (recordErr) console.error(`[Narrative] Could not record the failure: ${recordErr.message}`)
+      return fail(500, `Narrative generation failed: ${result.error}`)
     }
     const narrative = result.text
     console.log(`[Narrative] Generated (${claudeTiming}ms, ${narrative.length} chars)`)
 
     // Step 4b: title — best-effort, never blocks the narrative write, never dropped silently
     const titleOutcome = await generateTitle(narrative, (prompt) =>
-      callClaude(anthropicKey, '', prompt, { model: TITLE_MODEL, maxTokens: TITLE_MAX_TOKENS }),
+      callClaude(anthropicKey, '', prompt, { model: TITLE_MODEL, maxTokens: TITLE_MAX_TOKENS, signal: AbortSignal.timeout(TITLE_TIMEOUT_MS) }),
     )
     const title = titleOutcome.title
     if (titleOutcome.error) {
@@ -183,12 +199,13 @@ export default async (req: Request) => {
     // Step 5: write back
     // Drop any prior run's title keys so a title never outlives its narrative.
     const priorMeta: Record<string, unknown> = { ...meta }
-    for (const k of ['title', 'title_attempts', 'title_error']) delete priorMeta[k]
+    for (const k of ['title', 'title_attempts', 'title_error', 'narrative_error']) delete priorMeta[k]
     const updatedMetadata: Record<string, unknown> = {
       ...priorMeta,
       narrative_model: STAGE2_MODEL,
       prompt_version_narrative: PROMPT_VERSION_NARRATIVE,
       narrative_timing_ms: claudeTiming,
+      narrative_usage: result.usage ?? null,
       narrative_input_themes: themed.length,
       narrative_content_read: { ...content.gates, missing_keys: content.missing },
       narrative_user_prompt: userPrompt,
@@ -204,7 +221,7 @@ export default async (req: Request) => {
       .from('weave_profile_snapshots')
       .update({ narrative, generation_metadata: updatedMetadata })
       .eq('id', snapshotId)
-    if (updateErr) return Response.json({ error: `Failed to update snapshot: ${updateErr.message}` }, { status: 500 })
+    if (updateErr) return fail(500, `Failed to update snapshot: ${updateErr.message}`)
 
     return Response.json({ snapshot_id: snapshotId, prompt_version_narrative: PROMPT_VERSION_NARRATIVE, title, narrative })
   } catch (error) {
@@ -216,5 +233,4 @@ export default async (req: Request) => {
 
 export const config = {
   path: '/api/generate-snapshot-narrative',
-  timeoutSeconds: 120,
 }
