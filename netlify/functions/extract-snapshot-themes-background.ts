@@ -2,11 +2,17 @@
 // Reads a stage-1 snapshot (clusters + v2 provenance), reads node content for
 // the members, renders one theme-v2 user prompt per cluster, calls Claude once
 // per cluster, and writes the descriptions back to the snapshot row.
+//
+// A background function (the -background filename): the caller gets 202 at once
+// and the function has 15 minutes. Nothing it returns reaches the caller, so
+// every outcome is in the row or in the function log.
 
 import { createClient } from '@supabase/supabase-js'
 import type { AnchorProvenance, BoardName, ClusterObj } from '../lib/snapshot/types'
-import { callClaude } from '../lib/stage2/claude'
+import { callClaude, sumUsage } from '../lib/stage2/claude'
+import { STAGE2_DEADLINE_MS, THEME_CONCURRENCY } from '../lib/stage2/limits'
 import { STAGE2_MODEL } from '../lib/stage2/models.mjs'
+import { mapPool } from '../lib/stage2/pool'
 import { PROMPT_VERSION_THEME, THEME_MAX_TOKENS, THEME_SYSTEM_PROMPT_V2 } from '../lib/stage2/prompts'
 import { readNodeContent } from '../lib/stage2/reads'
 import { renderThemePrompt, type ThemeMember } from '../lib/stage2/renderTheme'
@@ -58,17 +64,22 @@ function timer(): () => number {
   return () => Math.round(performance.now() - start)
 }
 
+function fail(status: number, error: string): Response {
+  console.error(`[Themes] ${status}: ${error}`)
+  return Response.json({ error }, { status })
+}
+
 export default async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response(null, { status: 204 })
   if (req.method !== 'POST') return Response.json({ error: 'Method not allowed' }, { status: 405 })
 
   const anthropicKey = process.env.ANTHROPIC_API_KEY
-  if (!anthropicKey) return Response.json({ error: 'ANTHROPIC_API_KEY not configured' }, { status: 500 })
+  if (!anthropicKey) return fail(500, 'ANTHROPIC_API_KEY not configured')
 
   const supabaseUrl = process.env.SUPABASE_URL
   const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY
   if (!supabaseUrl || !supabaseKey) {
-    return Response.json({ error: 'SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY not configured' }, { status: 500 })
+    return fail(500, 'SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY not configured')
   }
   const supabase = createClient(supabaseUrl, supabaseKey)
 
@@ -80,7 +91,7 @@ export default async (req: Request) => {
     } catch {
       // invalid JSON
     }
-    if (!snapshotId) return Response.json({ error: 'snapshot_id is required' }, { status: 400 })
+    if (!snapshotId) return fail(400, 'snapshot_id is required')
 
     // Step 1: the stage-1 row
     const { data: snapshot, error: snapErr } = await supabase
@@ -88,52 +99,58 @@ export default async (req: Request) => {
       .select('id, clusters, generation_metadata')
       .eq('id', snapshotId)
       .single()
-    if (snapErr || !snapshot) return Response.json({ error: `Snapshot not found: ${snapshotId}` }, { status: 404 })
+    if (snapErr || !snapshot) return fail(404, `Snapshot not found: ${snapshotId}`)
 
     const clusters = snapshot.clusters as ClusterObj[] | null
     if (!clusters || clusters.length === 0) {
-      return Response.json({ error: 'No clusters to extract themes from' }, { status: 400 })
+      return fail(400, 'No clusters to extract themes from')
     }
     const meta = (snapshot.generation_metadata as StageOneMetadata | null) ?? {}
     if (!Array.isArray(meta.anchors) || !Array.isArray(meta.boards)) {
-      return Response.json(
-        { error: 'Snapshot lacks v2 provenance (anchors, boards); regenerate it with the current stage 1' },
-        { status: 400 },
-      )
+      return fail(400, 'Snapshot lacks v2 provenance (anchors, boards); regenerate it with the current stage 1')
     }
 
     // Step 2: content for every member, gated
     const memberKeys = [...new Set(clusters.flatMap((c) => c.member_node_ids))]
     const content = await readNodeContent(supabase, memberKeys)
 
-    // Steps 3-4: render and call, one cluster at a time
+    // Steps 3-4: render and call, a few clusters at a time, all under one deadline
     const tTotal = timer()
-    const perClusterTimings: number[] = []
-    let themesExtracted = 0
-    let themesFailed = 0
-    const themeResults: { cluster_id: string; size: number; theme_description: string }[] = []
+    const deadline = AbortSignal.timeout(STAGE2_DEADLINE_MS)
+    const anchors = meta.anchors
+    const boards = meta.boards
     const renderedPrompts: Record<string, string> = {}
-
     for (const cluster of clusters) {
+      renderedPrompts[cluster.cluster_id] = renderThemePrompt({ members: orderMembers(cluster, anchors, content.byKey), boards })
+    }
+
+    const calls = await mapPool(clusters, THEME_CONCURRENCY, async (cluster) => {
       const tCluster = timer()
-      const userPrompt = renderThemePrompt({ members: orderMembers(cluster, meta.anchors, content.byKey), boards: meta.boards })
-      renderedPrompts[cluster.cluster_id] = userPrompt
       console.log(`[Themes] ${cluster.cluster_id} (${cluster.size} nodes)…`)
+      const result = await callClaude(anthropicKey, THEME_SYSTEM_PROMPT_V2, renderedPrompts[cluster.cluster_id], {
+        maxTokens: THEME_MAX_TOKENS,
+        signal: deadline,
+      })
+      return { result, ms: tCluster() }
+    })
 
-      const result = await callClaude(anthropicKey, THEME_SYSTEM_PROMPT_V2, userPrompt, { maxTokens: THEME_MAX_TOKENS })
-      perClusterTimings.push(tCluster())
-
+    const failures: { cluster_id: string; error: string }[] = []
+    const themeResults: { cluster_id: string; size: number; theme_description: string }[] = []
+    clusters.forEach((cluster, i) => {
+      const { result } = calls[i]
       if (result.text === null) {
         console.error(`[Themes] Failed for ${cluster.cluster_id}: ${result.error}`)
-        themesFailed++
-        themeResults.push({ cluster_id: cluster.cluster_id, size: cluster.size, theme_description: cluster.theme_description })
+        failures.push({ cluster_id: cluster.cluster_id, error: result.error })
       } else {
         cluster.theme_description = result.text
-        themesExtracted++
-        themeResults.push({ cluster_id: cluster.cluster_id, size: cluster.size, theme_description: result.text })
       }
-    }
+      themeResults.push({ cluster_id: cluster.cluster_id, size: cluster.size, theme_description: cluster.theme_description })
+    })
+    const themesFailed = failures.length
+    const themesExtracted = clusters.length - themesFailed
+    const perClusterUsage = calls.map((c) => (c.result.text === null ? undefined : c.result.usage))
     const totalTiming = tTotal()
+    console.log(`[Themes] ${themesExtracted} extracted, ${themesFailed} failed in ${totalTiming}ms`)
 
     // Step 5: write back
     const updatedMetadata = {
@@ -141,8 +158,12 @@ export default async (req: Request) => {
       theme_extraction_model: STAGE2_MODEL,
       prompt_version_theme: PROMPT_VERSION_THEME,
       theme_extraction_timing_ms: totalTiming,
-      theme_extraction_per_cluster_ms: perClusterTimings,
+      theme_extraction_per_cluster_ms: calls.map((c) => c.ms),
+      theme_extraction_concurrency: THEME_CONCURRENCY,
       theme_extraction_errors: themesFailed,
+      theme_extraction_failures: failures,
+      theme_extraction_usage: sumUsage(perClusterUsage),
+      theme_extraction_per_cluster_usage: perClusterUsage.map((u) => u ?? null),
       theme_content_read: { ...content.gates, missing_keys: content.missing },
       theme_user_prompts: renderedPrompts,
     }
@@ -150,7 +171,7 @@ export default async (req: Request) => {
       .from('weave_profile_snapshots')
       .update({ clusters, generation_metadata: updatedMetadata })
       .eq('id', snapshotId)
-    if (updateErr) return Response.json({ error: `Failed to update snapshot: ${updateErr.message}` }, { status: 500 })
+    if (updateErr) return fail(500, `Failed to update snapshot: ${updateErr.message}`)
 
     return Response.json({
       snapshot_id: snapshotId,
@@ -169,6 +190,4 @@ export default async (req: Request) => {
 
 export const config = {
   path: '/api/extract-snapshot-themes',
-  // Sequential Claude calls, one per cluster, need more than the 30s default
-  timeoutSeconds: 300,
 }

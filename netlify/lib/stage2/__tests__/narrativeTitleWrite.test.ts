@@ -26,7 +26,7 @@ vi.mock('@supabase/supabase-js', () => ({
   }),
 }))
 
-const { default: handler } = await import('../../../functions/generate-snapshot-narrative')
+const { default: handler } = await import('../../../functions/generate-snapshot-narrative-background')
 
 const NARRATIVE = 'The narrative body.'
 const OVER = 'Clarity as the specific price of having nowhere to put what one sees'
@@ -101,5 +101,30 @@ describe('generate-snapshot-narrative title write', () => {
     const meta = updates[0].generation_metadata as Record<string, unknown>
     expect(meta).not.toHaveProperty('title')
     expect(meta.title_error).toEqual({ phase: 'title_generation', reason: 'HTTP 529: overloaded', attempts: 1, rejected_values: [] })
+  })
+})
+
+describe('generate-snapshot-narrative failure and usage write', () => {
+  it('records a failed narrative call in the row and leaves the narrative and title alone', async () => {
+    claudeResults.push({ text: null, error: 'Deadline reached before the reply finished', retryable: false })
+    const res = await handler(request())
+    expect(res.status).toBe(500)
+    expect(callClaude).toHaveBeenCalledTimes(1)
+    expect(updates).toHaveLength(1)
+    expect(updates[0]).not.toHaveProperty('narrative')
+    const meta = updates[0].generation_metadata as Record<string, unknown>
+    expect(meta.title).toBe('Stale title from a previous narrative')
+    expect(meta.narrative_error).toMatchObject({ reason: 'Deadline reached before the reply finished', model: 'claude-fable-5-2' })
+  })
+
+  it('writes token usage with the narrative and clears an earlier narrative_error', async () => {
+    ;(row.generation_metadata as Record<string, unknown>).narrative_error = { reason: 'HTTP 529: overloaded' }
+    claudeResults.push({ text: NARRATIVE, error: null, usage: { input_tokens: 5200, output_tokens: 4100 } }, { text: 'A short title', error: null })
+    await handler(request())
+    const meta = updates[0].generation_metadata as Record<string, unknown>
+    expect(updates[0].narrative).toBe(NARRATIVE)
+    expect(meta.narrative_usage).toEqual({ input_tokens: 5200, output_tokens: 4100 })
+    expect(meta.narrative_model).toBe('claude-fable-5-2')
+    expect(meta).not.toHaveProperty('narrative_error')
   })
 })
