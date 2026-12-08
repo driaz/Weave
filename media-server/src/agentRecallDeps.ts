@@ -11,18 +11,19 @@ export function supabaseRecallReads(
   return {
     // Same call as fetchRetrievalContext (src/services/voice/retrievalContext.ts):
     // threshold 0 returns the full ranked band and the floor is applied by
-    // the caller. There is no anchor edge here, so nothing is excluded, and
-    // null live ids leave orphan-drop off (archived rows are already
-    // filtered by the RPC, migration 038).
-    async matchNodes({ queryVector, boardId, cap }, signal) {
+    // the caller. /api/agent-recall has no anchor edge, so it excludes
+    // nothing, and null live ids leave orphan-drop off (archived rows are
+    // already filtered by the RPC, migration 038). The custom-LLM route
+    // passes both from the session's anchor edge.
+    async matchNodes({ queryVector, boardId, cap, excludedNodeIds = [], liveNodeIds = null }, signal) {
       const { data, error } = await client
         .rpc('match_retrieval_context', {
           query_embedding: JSON.stringify(queryVector),
           p_board_id: boardId,
           p_match_threshold: 0,
           p_total_cap: cap,
-          p_excluded_node_ids: [],
-          p_live_node_ids: null,
+          p_excluded_node_ids: excludedNodeIds,
+          p_live_node_ids: liveNodeIds,
         })
         .abortSignal(signal)
       if (error) throw new Error(`match_retrieval_context: ${error.message}`)

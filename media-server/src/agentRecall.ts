@@ -38,7 +38,7 @@ export interface AgentRecallDeps {
   embedQuery: (text: string, signal: AbortSignal) => Promise<number[]>
   /** match_retrieval_context for one board. Throws on an RPC error. */
   matchNodes: (
-    args: { queryVector: number[]; boardId: string; cap: number },
+    args: { queryVector: number[]; boardId: string; cap: number; excludedNodeIds?: string[]; liveNodeIds?: string[] | null },
     signal: AbortSignal,
   ) => Promise<AgentRecallRow[]>
   /** Client node id → title for one board. Throws on a query error. */

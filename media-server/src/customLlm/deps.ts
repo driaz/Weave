@@ -1,7 +1,17 @@
 import { readFileSync } from 'node:fs'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { parseStoredEmbedding, type DepositRow, type TurnMemory } from './retrieval.js'
-import type { MemoryStore, VoicePrompts } from './route.js'
+import type { CustomLlmDeps, MemoryStore, VoicePrompts } from './route.js'
+import {
+  assembleEdgeContext,
+  clientNodeId,
+  connectionFromEdge,
+  connectionIdentity,
+  type BoardNodeRow,
+  type EdgeRow,
+  type SessionContext,
+} from './sessionContext.js'
+import { SESSION_TOKEN_TTL_SECONDS, type SessionClaims } from './sessionToken.js'
 
 // Copies of the repo-root prompts/ files the client voice path imports; the
 // image only ships media-server/prompts. customLlm.test.ts fails if a copy
@@ -46,78 +56,116 @@ export function createMemoryStore(ttlMs = 30 * 60 * 1000, maxEntries = 500): Mem
   }
 }
 
+/** One promise per key for `ttlMs`, oldest out past `maxEntries`. A rejected one is forgotten, so the next request retries. */
+export function memoize<T>(ttlMs: number, maxEntries: number): (key: string, load: () => Promise<T>) => Promise<T> {
+  const entries = new Map<string, { value: Promise<T>; expiresAt: number }>()
+  return (key, load) => {
+    const hit = entries.get(key)
+    if (hit && hit.expiresAt > Date.now()) return hit.value
+    const entry = { value: load(), expiresAt: Date.now() + ttlMs }
+    entries.delete(key)
+    entries.set(key, entry)
+    entry.value.catch(() => {
+      if (entries.get(key) === entry) entries.delete(key)
+    })
+    while (entries.size > maxEntries) {
+      const oldest = entries.keys().next()
+      if (oldest.done) break
+      entries.delete(oldest.value)
+    }
+    return entry.value
+  }
+}
+
 /**
- * The deposit corpus for a board's owner. The client reads
- * real_voice_session_deposits under RLS and so sees one user's rows; the
- * service-role client sees everyone's, so the owner filter is applied here.
- * Cached per board (the rows carry 3072-dim embeddings; loading them per turn
- * would cost more than the turn). Past the TTL the cached rows keep being
- * served while one reload runs behind them, so no turn waits on a reload.
+ * One user's deposit corpus. The client reads real_voice_session_deposits
+ * under RLS and so sees its own rows; the service-role client sees
+ * everyone's, so the user filter is applied here.
  */
-export function supabaseDepositLoader(
+export async function loadUserDeposits(client: SupabaseClient, userId: string): Promise<DepositRow[]> {
+  const sessions = await client.from('voice_sessions').select('id').eq('user_id', userId)
+  if (sessions.error) throw new Error(`voice_sessions: ${sessions.error.message}`)
+  const sessionIds = ((sessions.data ?? []) as { id: string }[]).map((s) => s.id)
+  if (sessionIds.length === 0) return []
+
+  const deposits = await client.from('real_voice_session_deposits').select('id, body, embedding').in('session_id', sessionIds)
+  if (deposits.error) throw new Error(`real_voice_session_deposits: ${deposits.error.message}`)
+
+  const rows: DepositRow[] = []
+  for (const raw of (deposits.data ?? []) as { id: unknown; body: unknown; embedding: unknown }[]) {
+    const embedding = parseStoredEmbedding(raw.embedding)
+    if (embedding && typeof raw.id === 'string' && typeof raw.body === 'string') {
+      rows.push({ id: raw.id, body: raw.body, embedding })
+    }
+  }
+  return rows
+}
+
+const EDGE_COLUMNS = 'id, source_node_id, target_node_id, relationship_label, data'
+const NODE_COLUMNS = 'id, card_type, link_type, url, title, description, text_content, data'
+
+/**
+ * The anchor edge's context, read with the service-role client. Every read is
+ * filtered by the token's user as well as its board: RLS is bypassed here.
+ * The edge and node reads throw; the edge embedding and the profile snapshot
+ * are best-effort, as on the client (no opener retrieval, no RECENT THINKING).
+ */
+export async function loadSessionContext(client: SupabaseClient, claims: SessionClaims): Promise<SessionContext> {
+  const onBoard = (table: string, columns: string) =>
+    client.from(table).select(columns).eq('board_id', claims.boardId).eq('user_id', claims.userId)
+  const [edges, nodeIds] = await Promise.all([onBoard('edges', EDGE_COLUMNS), onBoard('nodes', 'id, client_id:data->>_clientNodeId')])
+  if (edges.error) throw new Error(`edges: ${edges.error.message}`)
+  if (nodeIds.error) throw new Error(`nodes: ${nodeIds.error.message}`)
+  const edgeRows = (edges.data ?? []) as unknown as EdgeRow[]
+  const anchor = edgeRows.find((e) => e.id === claims.edgeId)
+  if (!anchor) throw new Error('edges: anchor edge not found on this board')
+  const clientIds = new Map(((nodeIds.data ?? []) as unknown as { id: string; client_id: string | null }[]).map((n) => [n.id, clientNodeId(n)]))
+  const connection = connectionFromEdge(anchor, clientIds)
+
+  const edgeVector = async (): Promise<number[] | null> => {
+    if (!connection) return null
+    const { mode, lo, hi } = connectionIdentity(connection)
+    const { data, error } = await onBoard('weave_edge_embeddings', 'embedding').eq('mode', mode).eq('node_lo', lo).eq('node_hi', hi).maybeSingle()
+    return error || !data ? null : parseStoredEmbedding((data as unknown as { embedding: unknown }).embedding)
+  }
+  const recentThinking = async (): Promise<string | null> => {
+    const { data, error } = await client
+      .from('weave_profile_snapshots')
+      .select('narrative')
+      .eq('user_id', claims.userId)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle()
+    const narrative = error ? '' : (data as { narrative?: unknown } | null)?.narrative
+    return typeof narrative === 'string' && narrative.trim() ? narrative.trim() : null
+  }
+  const [endpoints, vector, narrative] = await Promise.all([
+    onBoard('nodes', NODE_COLUMNS).in('id', [anchor.source_node_id, anchor.target_node_id]),
+    edgeVector().catch(() => null),
+    recentThinking().catch(() => null),
+  ])
+  if (endpoints.error) throw new Error(`nodes: ${endpoints.error.message}`)
+  return {
+    ...assembleEdgeContext(anchor, edgeRows, clientIds, (endpoints.data ?? []) as unknown as BoardNodeRow[]),
+    recentThinking: narrative,
+    edgeVector: vector,
+  }
+}
+
+/**
+ * The route's two per-call reads, each loaded once per voice session and
+ * shared by every request of the call (and by every request that arrives
+ * while a load is in flight, so not tied to one request's abort signal).
+ * Deposit rows carry 3072-dim embeddings, so few corpora are kept at once.
+ */
+export function supabaseSessionReads(
   client: SupabaseClient,
-  ttlMs = 10 * 60 * 1000,
-): (boardId: string, signal: AbortSignal) => Promise<DepositRow[]> {
-  let cache: { boardId: string; rows: Promise<DepositRow[]>; expiresAt: number } | null = null
-
-  // Deliberately not tied to one request's abort signal: the load is shared
-  // by every turn that arrives while it is in flight.
-  async function load(boardId: string): Promise<DepositRow[]> {
-    const board = await client.from('boards').select('user_id').eq('id', boardId).maybeSingle()
-    if (board.error) throw new Error(`boards: ${board.error.message}`)
-    const userId = (board.data as { user_id?: string } | null)?.user_id
-    if (!userId) throw new Error('boards: board not found')
-
-    const sessions = await client.from('voice_sessions').select('id').eq('user_id', userId)
-    if (sessions.error) throw new Error(`voice_sessions: ${sessions.error.message}`)
-    const sessionIds = ((sessions.data ?? []) as { id: string }[]).map((s) => s.id)
-    if (sessionIds.length === 0) return []
-
-    const deposits = await client
-      .from('real_voice_session_deposits')
-      .select('id, body, embedding')
-      .in('session_id', sessionIds)
-    if (deposits.error) throw new Error(`real_voice_session_deposits: ${deposits.error.message}`)
-
-    const rows: DepositRow[] = []
-    for (const raw of (deposits.data ?? []) as { id: unknown; body: unknown; embedding: unknown }[]) {
-      const embedding = parseStoredEmbedding(raw.embedding)
-      if (embedding && typeof raw.id === 'string' && typeof raw.body === 'string') {
-        rows.push({ id: raw.id, body: raw.body, embedding })
-      }
-    }
-    return rows
-  }
-
-  function start(boardId: string): Promise<DepositRow[]> {
-    const rows = load(boardId)
-    rows.then(
-      () => {
-        cache = { boardId, rows, expiresAt: Date.now() + ttlMs }
-      },
-      () => {}, // A failed load is not cached; what was there before stays.
-    )
-    return rows
-  }
-  let refreshing = false
-
-  return (boardId) => {
-    if (!cache || cache.boardId !== boardId) {
-      cache = { boardId, rows: start(boardId), expiresAt: Date.now() + ttlMs }
-      const entry = cache
-      entry.rows.catch(() => {
-        if (cache === entry) cache = null
-      })
-      return entry.rows
-    }
-    if (cache.expiresAt <= Date.now() && !refreshing) {
-      refreshing = true
-      start(boardId)
-        .catch(() => {})
-        .finally(() => {
-          refreshing = false
-        })
-    }
-    return cache.rows
+  ttlMs = SESSION_TOKEN_TTL_SECONDS * 1000,
+): Pick<CustomLlmDeps, 'loadContext' | 'loadDeposits'> {
+  const contexts = memoize<SessionContext>(ttlMs, 100)
+  const deposits = memoize<DepositRow[]>(ttlMs, 10)
+  return {
+    loadContext: (claims) => contexts(claims.sessionId, () => loadSessionContext(client, claims)),
+    loadDeposits: (claims) => deposits(claims.sessionId, () => loadUserDeposits(client, claims.userId)),
   }
 }
