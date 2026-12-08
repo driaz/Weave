@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net'
 import Fastify from 'fastify'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { describe, expect, it, vi } from 'vitest'
-import { createMemoryStore, loadVoicePrompts, supabaseDepositLoader } from '../customLlm/deps'
+import { createMemoryStore, loadUserDeposits, loadVoicePrompts, supabaseSessionReads } from '../customLlm/deps'
 import { translateStream, type StreamSummary } from '../customLlm/openaiStream'
 import * as server from '../customLlm/retrieval'
 import {
@@ -15,6 +15,8 @@ import {
   registerCustomLlmRoute,
   type CustomLlmDeps,
 } from '../customLlm/route'
+import type { SessionContext } from '../customLlm/sessionContext'
+import { signSessionToken, type SessionClaims } from '../customLlm/sessionToken'
 import { buildSystemBlocks } from '../../../src/services/voice/buildSystemPrompt'
 import { toSystemParam } from '../../../src/services/voice/conversationOrchestrator'
 import { DEPOSIT_K, scoreDeposits } from '../../../src/services/voice/depositRetrieval'
@@ -22,8 +24,29 @@ import * as client from '../../../src/services/voice/retrievalContext'
 
 const BOARD = '11111111-2222-4333-8444-555555555555'
 const KEY = 'test-llm-key'
+const SECRET = 'test-session-secret-0123456789abcdef'
+const CLAIMS: SessionClaims = {
+  sessionId: 'aaaaaaaa-1111-4111-8111-111111111111',
+  userId: 'bbbbbbbb-2222-4222-8222-222222222222',
+  boardId: BOARD,
+  edgeId: 'cccccccc-3333-4333-8333-333333333333',
+  expiresAt: Math.floor(Date.now() / 1000) + 600,
+}
+const TOKEN = signSessionToken(CLAIMS, SECRET)
+/** What the session's anchor edge loads to. No edge embedding and no snapshot unless a test says so. */
+const CONTEXT: SessionContext = {
+  connectionContext: 'Restraint — both treat holding back as nerve.',
+  nodeContent: 'Node 1 (text): A\nA body\n\nNode 2 (text): B\nB body',
+  recentThinking: null,
+  excludedNodeIds: ['a', 'b', 'c'],
+  liveNodeIds: ['a', 'b', 'c', 'n1', 'n2', 'n3'],
+  edgeVector: null,
+}
 const PROMPTS = { role: 'ROLE', cadenceOpening: 'OPENING', cadenceFollowup: 'FOLLOWUP' }
 const repoFile = (path: string) => readFileSync(new URL(`../../../${path}`, import.meta.url), 'utf8')
+/** The app's own stable block for the same edge: what the endpoint must send, byte for byte. */
+const stable = (cadence: string, recentThinking?: string) =>
+  buildSystemBlocks({ role: 'ROLE', cadence, recentThinking, connectionContext: CONTEXT.connectionContext, nodeContent: CONTEXT.nodeContent })[1]
 
 const NODES: server.NodeRow[] = [
   { ref_id: 'n1', content: 'A post about courage expanding or shrinking your life.', similarity: 0.8 },
@@ -58,10 +81,11 @@ function anthropicBody(events: Record<string, unknown>[] = ANTHROPIC_EVENTS): Re
 
 function build(overrides: Partial<CustomLlmDeps> = {}, env: Partial<ReturnType<CustomLlmDeps['getEnv']>> = {}) {
   const deps = {
-    getEnv: () => ({ enabled: '1', key: KEY, boardId: BOARD, ...env }),
+    getEnv: () => ({ enabled: '1', key: KEY, sessionSecret: SECRET, ...env }),
     prompts: PROMPTS,
     embedQuery: vi.fn(async () => [1, 0]),
     matchNodes: vi.fn(async () => NODES),
+    loadContext: vi.fn(async () => CONTEXT),
     loadDeposits: vi.fn(async () => DEPOSITS),
     callAnthropic: vi.fn(async () => new Response(anthropicBody())),
     memory: createMemoryStore(),
@@ -72,8 +96,19 @@ function build(overrides: Partial<CustomLlmDeps> = {}, env: Partial<ReturnType<C
   return { app, deps }
 }
 
-const post = (app: ReturnType<typeof Fastify>, messages: unknown, headers: Record<string, string> = { 'x-weave-llm-key': KEY }) =>
-  app.inject({ method: 'POST', url: '/v1/chat/completions', headers, payload: { model: 'ignored', messages, stream: true, temperature: 0.3 } })
+// Every request carries a valid session token unless a test passes its own: without one the route refuses.
+const post = (
+  app: ReturnType<typeof Fastify>,
+  messages: unknown,
+  headers: Record<string, string> = { 'x-weave-llm-key': KEY },
+  extra: Record<string, unknown> = {},
+) =>
+  app.inject({
+    method: 'POST',
+    url: '/v1/chat/completions',
+    headers: { 'x-weave-session': TOKEN, ...headers },
+    payload: { model: 'ignored', messages, stream: true, temperature: 0.3, ...extra },
+  })
 
 const frames = (body: string) =>
   body
@@ -135,9 +170,9 @@ describe('parity with the client voice path', () => {
   })
 
   it('lays the system blocks out like toSystemParam', () => {
-    const blocks = buildSystemBlocks({ role: 'ROLE', cadence: 'FOLLOWUP', connectionContext: '', nodeContent: '' })
-    const ours = buildSystem(PROMPTS, { opening: false, sessionContext: '', volatile: '\n\nV' })
-    expect(ours).toEqual(toSystemParam([blocks[0], 'FOLLOWUP', '\n\nV']))
+    const blocks = buildSystemBlocks({ role: 'ROLE', cadence: 'FOLLOWUP', connectionContext: CONTEXT.connectionContext, nodeContent: CONTEXT.nodeContent })
+    const ours = buildSystem(PROMPTS, { opening: false, context: CONTEXT, volatile: '\n\nV' })
+    expect(ours).toEqual(toSystemParam([blocks[0], blocks[1], '\n\nV']))
   })
 })
 
@@ -232,9 +267,10 @@ describe('POST /v1/chat/completions', () => {
     expect((await post(app, messages, { authorization: `Bearer ${KEY}` })).statusCode).toBe(200)
   })
 
-  it('is 401 when no key is configured, 500 without a board, 503 without prompts', async () => {
+  it('is 401 when no key is configured, 500 without a session secret, 503 without prompts', async () => {
     expect((await post(build({}, { key: undefined }).app, [])).statusCode).toBe(401)
-    expect((await post(build({}, { boardId: undefined }).app, [])).statusCode).toBe(500)
+    expect((await post(build({}, { sessionSecret: undefined }).app, [])).statusCode).toBe(500)
+    expect((await post(build({}, { sessionSecret: 'too-short' }).app, [])).statusCode).toBe(500)
     expect((await post(build({ prompts: null }).app, [])).statusCode).toBe(503)
   })
 
@@ -258,7 +294,10 @@ describe('POST /v1/chat/completions', () => {
     expect(parsed.slice(0, -1).map((f) => (JSON.parse(f) as { choices: { delta: { content?: string } }[] }).choices[0]?.delta.content ?? '').join('')).toBe('Hello there.')
 
     expect(deps.embedQuery).toHaveBeenCalledExactlyOnceWith('Tell me about courage.', expect.any(AbortSignal))
-    expect(deps.matchNodes).toHaveBeenCalledExactlyOnceWith({ queryVector: [1, 0], boardId: BOARD, cap: server.NODE_K }, expect.any(AbortSignal))
+    expect(deps.matchNodes).toHaveBeenCalledExactlyOnceWith(
+      { queryVector: [1, 0], boardId: BOARD, cap: server.NODE_K, excludedNodeIds: CONTEXT.excludedNodeIds, liveNodeIds: CONTEXT.liveNodeIds },
+      expect.any(AbortSignal),
+    )
 
     const sent = sentBody(deps)
     expect(sent).toMatchObject({
@@ -272,11 +311,9 @@ describe('POST /v1/chat/completions', () => {
     // Stable blocks carry the cache breakpoints; the working-memory block is last and unmarked.
     expect(sent.system).toHaveLength(3)
     expect(sent.system[0]).toEqual({ type: 'text', text: 'ROLE\n\n---\n\n', cache_control: { type: 'ephemeral' } })
-    expect(sent.system[1]).toEqual({
-      type: 'text',
-      text: 'FOLLOWUP\n\n---\n\nSESSION CONTEXT\n\nEdge: restraint as nerve.',
-      cache_control: { type: 'ephemeral' },
-    })
+    // The edge's context comes from the session, not from the agent's system prompt.
+    expect(sent.system[1]).toEqual({ type: 'text', text: stable('FOLLOWUP'), cache_control: { type: 'ephemeral' } })
+    expect(JSON.stringify(sent)).not.toContain('Edge: restraint as nerve.')
     expect(sent.system[2]?.cache_control).toBeUndefined()
     expect(sent.system[2]?.text).toContain('RELATED MATERIAL')
     expect(sent.system[2]?.text).toContain('courage expanding or shrinking')
@@ -310,13 +347,14 @@ describe('POST /v1/chat/completions', () => {
     expect(sentBody(deps, 2).system[2]?.text).not.toContain('SURFACED THIS SESSION')
   })
 
-  it('uses the opening cadence and skips retrieval when the user has not spoken', async () => {
+  it('uses the opening cadence and skips retrieval when the user has not spoken and the edge has no embedding', async () => {
     const { app, deps } = build()
     expect((await post(app, [{ role: 'system', content: 'ctx' }])).statusCode).toBe(200)
     expect(deps.embedQuery).not.toHaveBeenCalled()
+    expect(deps.matchNodes).not.toHaveBeenCalled()
     const sent = sentBody(deps)
     expect(sent.system).toHaveLength(2)
-    expect(sent.system[1]?.text).toBe('OPENING\n\n---\n\nSESSION CONTEXT\n\nctx')
+    expect(sent.system[1]?.text).toBe(stable('OPENING'))
     expect(sent.messages).toEqual([{ role: 'user', content: 'Begin.' }])
   })
 
@@ -389,7 +427,7 @@ describe('POST /v1/chat/completions', () => {
       // The system prompt is the two stable blocks only: nothing in it changes between turns.
       expect(sent.system).toEqual([
         { type: 'text', text: 'ROLE\n\n---\n\n', cache_control: { type: 'ephemeral' } },
-        { type: 'text', text: 'FOLLOWUP\n\n---\n\nSESSION CONTEXT\n\nEdge: restraint as nerve.', cache_control: { type: 'ephemeral' } },
+        { type: 'text', text: stable('FOLLOWUP'), cache_control: { type: 'ephemeral' } },
       ])
       expect(sent.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user'])
       expect(sent.messages[0]?.content).toEqual([{ type: 'text', text: 'Begin.' }])
@@ -436,7 +474,7 @@ describe('POST /v1/chat/completions', () => {
     })
 
     it('has no history breakpoint and no memory block on the opening turn', () => {
-      const { system, messages } = buildCachedPrompt(PROMPTS, { opening: true, sessionContext: '', volatile: '', history: [{ role: 'user', content: 'Begin.' }] })
+      const { system, messages } = buildCachedPrompt(PROMPTS, { opening: true, context: CONTEXT, volatile: '', history: [{ role: 'user', content: 'Begin.' }] })
       expect(system).toHaveLength(2)
       expect(messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'Begin.' }] }])
     })
@@ -488,7 +526,7 @@ describe('POST /v1/chat/completions', () => {
       const client = new AbortController()
       const res = await fetch(`http://127.0.0.1:${(app.server.address() as AddressInfo).port}/v1/chat/completions`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-weave-llm-key': KEY },
+        headers: { 'content-type': 'application/json', 'x-weave-llm-key': KEY, 'x-weave-session': TOKEN },
         body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], stream: true }),
         signal: client.signal,
       })
@@ -512,7 +550,7 @@ describe('memoryKey', () => {
   })
 })
 
-describe('supabaseDepositLoader', () => {
+describe('the per-session deposit read', () => {
   function fakeClient(tables: Record<string, { data?: unknown; error?: { message: string } }>) {
     const calls: { table: string; filter: [string, unknown] }[] = []
     const client = {
@@ -530,52 +568,50 @@ describe('supabaseDepositLoader', () => {
     }
     return { client: client as unknown as SupabaseClient, calls }
   }
-  const signal = new AbortController().signal
+  const DEPOSIT_TABLES = {
+    voice_sessions: { data: [{ id: 's1' }, { id: 's2' }] },
+    real_voice_session_deposits: {
+      data: [
+        { id: 'd1', body: 'kept', embedding: '[0.1,0.2]' },
+        { id: 'd2', body: 'bad embedding', embedding: 'nope' },
+        { id: null, body: 'no id', embedding: [1, 2] },
+      ],
+    },
+  }
 
-  it("reads only the board owner's deposits, drops unparseable rows, and caches", async () => {
-    const { client, calls } = fakeClient({
-      boards: { data: { user_id: 'u1' } },
-      voice_sessions: { data: [{ id: 's1' }, { id: 's2' }] },
-      real_voice_session_deposits: {
-        data: [
-          { id: 'd1', body: 'kept', embedding: '[0.1,0.2]' },
-          { id: 'd2', body: 'bad embedding', embedding: 'nope' },
-          { id: null, body: 'no id', embedding: [1, 2] },
-        ],
-      },
-    })
-    const load = supabaseDepositLoader(client)
-    expect(await load(BOARD, signal)).toEqual([{ id: 'd1', body: 'kept', embedding: [0.1, 0.2] }])
+  it("reads only the token user's deposits and drops unparseable rows", async () => {
+    const { client, calls } = fakeClient(DEPOSIT_TABLES)
+    expect(await loadUserDeposits(client, CLAIMS.userId)).toEqual([{ id: 'd1', body: 'kept', embedding: [0.1, 0.2] }])
+    // The user comes from the token. The board's owner is not looked up any more.
     expect(calls).toEqual([
-      { table: 'boards', filter: ['id', BOARD] },
-      { table: 'voice_sessions', filter: ['user_id', 'u1'] },
+      { table: 'voice_sessions', filter: ['user_id', CLAIMS.userId] },
       { table: 'real_voice_session_deposits', filter: ['session_id', ['s1', 's2']] },
     ])
-    await load(BOARD, signal)
-    expect(calls).toHaveLength(3)
   })
 
-  it('serves the cached rows past the TTL while one reload runs behind them', async () => {
-    const tables = {
-      boards: { data: { user_id: 'u1' } },
-      voice_sessions: { data: [{ id: 's1' }] },
-      real_voice_session_deposits: { data: [{ id: 'd1', body: 'old', embedding: [1] }] },
-    }
-    const { client, calls } = fakeClient(tables)
-    const load = supabaseDepositLoader(client, 0)
-    expect((await load(BOARD, signal))[0]?.body).toBe('old')
-    tables.real_voice_session_deposits.data = [{ id: 'd1', body: 'new', embedding: [1] }]
-    // Expired: this call still answers from the cache and starts a reload.
-    expect((await load(BOARD, signal))[0]?.body).toBe('old')
-    await vi.waitFor(async () => expect((await load(BOARD, signal))[0]?.body).toBe('new'))
-    expect(calls.length).toBeGreaterThanOrEqual(6)
+  it('loads once per voice session, and again for another session', async () => {
+    const { client, calls } = fakeClient(DEPOSIT_TABLES)
+    const { loadDeposits } = supabaseSessionReads(client)
+    expect(await loadDeposits(CLAIMS)).toHaveLength(1)
+    await loadDeposits(CLAIMS)
+    expect(calls).toHaveLength(2)
+    await loadDeposits({ ...CLAIMS, sessionId: 'dddddddd-4444-4444-8444-444444444444' })
+    expect(calls).toHaveLength(4)
+  })
+
+  it('reloads once the session entry has expired', async () => {
+    const { client, calls } = fakeClient(DEPOSIT_TABLES)
+    const { loadDeposits } = supabaseSessionReads(client, 0)
+    await loadDeposits(CLAIMS)
+    await loadDeposits(CLAIMS)
+    expect(calls).toHaveLength(4)
   })
 
   it('throws on a read error and does not cache the failure', async () => {
-    const { client, calls } = fakeClient({ boards: { error: { message: 'boom' } } })
-    const load = supabaseDepositLoader(client)
-    await expect(load(BOARD, signal)).rejects.toThrow('boards: boom')
-    await expect(load(BOARD, signal)).rejects.toThrow('boards: boom')
+    const { client, calls } = fakeClient({ voice_sessions: { error: { message: 'boom' } } })
+    const { loadDeposits } = supabaseSessionReads(client)
+    await expect(loadDeposits(CLAIMS)).rejects.toThrow('voice_sessions: boom')
+    await expect(loadDeposits(CLAIMS)).rejects.toThrow('voice_sessions: boom')
     expect(calls).toHaveLength(2)
   })
 })

@@ -27,7 +27,10 @@ import { createDepositGenerator } from './deposits/generateDeposits.js'
 import { depositsEnabled, registerVoiceDepositsRoute } from './deposits/depositsRoute.js'
 import { createDepositSweep } from './deposits/depositsSweep.js'
 import { registerCustomLlmRoute } from './customLlm/route.js'
-import { createMemoryStore, loadVoicePrompts, supabaseDepositLoader } from './customLlm/deps.js'
+import { createMemoryStore, loadVoicePrompts, supabaseSessionReads } from './customLlm/deps.js'
+import { sessionSecretUsable } from './customLlm/sessionToken.js'
+import { pipelineIsAgents, registerVoiceAgentTokenRoute } from './voiceAgentToken.js'
+import { supabaseOwnershipReads } from './voiceAgentTokenDeps.js'
 
 const PORT = Number(process.env.PORT ?? 3000)
 
@@ -393,23 +396,24 @@ registerAgentRecallRoute(app, {
   ...supabaseRecallReads(admin),
 })
 
-// ElevenLabs Agents custom-LLM spike (off unless CUSTOM_LLM_ENABLED=1). Its
-// own route: the voice path above (/api/claude, /api/tts-stream) is untouched.
+// ElevenLabs Agents custom LLM (off unless CUSTOM_LLM_ENABLED=1). Its own
+// route: the voice path above (/api/claude, /api/tts-stream) is untouched.
+// The board, anchor edge and user of a call come from the Weave session token
+// on each request, signed with VOICE_SESSION_SECRET.
 const customLlmEnv = () => ({
   enabled: process.env.CUSTOM_LLM_ENABLED,
   key: process.env.CUSTOM_LLM_KEY,
-  boardId: process.env.CUSTOM_LLM_BOARD_ID,
+  sessionSecret: process.env.VOICE_SESSION_SECRET,
   fast: process.env.CUSTOM_LLM_FAST,
   promptCache: process.env.CUSTOM_LLM_PROMPT_CACHE,
 })
 const voicePrompts = loadVoicePrompts()
-const loadDeposits = supabaseDepositLoader(admin)
 registerCustomLlmRoute(app, {
   getEnv: customLlmEnv,
   prompts: voicePrompts,
   embedQuery: embedQueryText,
   matchNodes: supabaseRecallReads(admin).matchNodes,
-  loadDeposits,
+  ...supabaseSessionReads(admin),
   callAnthropic: (body, signal) =>
     fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
@@ -423,16 +427,35 @@ registerCustomLlmRoute(app, {
     }),
   memory: createMemoryStore(),
 })
-if (customLlmEnv().enabled === '1') {
-  const { boardId } = customLlmEnv()
-  app.log.info({ event: 'custom_llm.config', boardId: boardId ?? null, fast: customLlmEnv().fast === '1', promptCache: customLlmEnv().promptCache === '1', prompts: voicePrompts !== null }, 'custom llm enabled')
-  // Warm the deposit corpus so the first turn of a call does not pay for it.
-  if (boardId) {
-    loadDeposits(boardId, new AbortController().signal)
-      .then((rows) => app.log.info({ event: 'custom_llm.deposits_warmed', rows: rows.length }, 'custom llm deposits warmed'))
-      .catch((err: unknown) => app.log.warn({ event: 'custom_llm.deposits_failed', err: String(err) }, 'custom llm deposits failed'))
-  }
-}
+
+// What the app asks on Speak: which voice pipeline to run, with the
+// credentials for the Agents one. VOICE_PIPELINE is the switch; anything but
+// 'agents', or anything missing or failing behind it, answers 'app'.
+const voiceAgentEnv = () => ({
+  pipeline: process.env.VOICE_PIPELINE,
+  customLlmEnabled: process.env.CUSTOM_LLM_ENABLED,
+  apiKey: process.env.ELEVENLABS_API_KEY,
+  agentId: process.env.ELEVENLABS_AGENT_ID,
+  sessionSecret: process.env.VOICE_SESSION_SECRET,
+})
+registerVoiceAgentTokenRoute(app, {
+  verifyUserToken,
+  getEnv: voiceAgentEnv,
+  ...supabaseOwnershipReads(admin),
+})
+app.log.info(
+  {
+    event: 'custom_llm.config',
+    enabled: customLlmEnv().enabled === '1',
+    sessionSecret: sessionSecretUsable(customLlmEnv().sessionSecret),
+    fast: customLlmEnv().fast === '1',
+    promptCache: customLlmEnv().promptCache === '1',
+    prompts: voicePrompts !== null,
+    pipeline: pipelineIsAgents(voiceAgentEnv().pipeline) ? 'agents' : 'app',
+    agentId: Boolean(voiceAgentEnv().agentId),
+  },
+  'custom llm config',
+)
 
 // Voice-session deposits: generated when a session ends (POST from the
 // client) with a periodic sweep as the backstop. DEPOSITS_AUTO_ENABLED is

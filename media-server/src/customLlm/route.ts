@@ -12,11 +12,15 @@ import {
   type NodeRow,
   type TurnMemory,
 } from './retrieval.js'
+import { buildStableBlock, type SessionContext } from './sessionContext.js'
+import { readSessionToken, sessionSecretUsable, type SessionClaims } from './sessionToken.js'
 
-// Spike: an OpenAI-compatible chat-completions endpoint for an ElevenLabs
-// Agents custom LLM. ElevenLabs owns STT, turn detection, barge-in and TTS;
-// this route owns the Weave turn: working-memory retrieval, the prompt, and
-// the Opus stream. The existing voice path does not call it.
+// An OpenAI-compatible chat-completions endpoint for an ElevenLabs Agents
+// custom LLM. ElevenLabs owns STT, turn detection, barge-in and TTS; this
+// route owns the Weave turn: working-memory retrieval, the prompt, and the
+// Opus stream. Which user, board and anchor edge a call is about comes from
+// the Weave session token on every request (sessionToken.ts), never from the
+// request's own say-so. The existing voice path does not call it.
 
 // Mirror MODEL / MAX_TOKENS and the request shape in
 // src/services/voice/conversationOrchestrator.ts (customLlm.test.ts fails if
@@ -24,7 +28,10 @@ import {
 export const CUSTOM_LLM_MODEL = 'claude-opus-5-5'
 export const CUSTOM_LLM_MAX_TOKENS = 4096
 export const CUSTOM_LLM_RETRIEVAL_TIMEOUT_MS = 2000
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+/** The edge's context is the prompt: without it the request is refused, so it gets longer than a retrieval band. */
+export const CUSTOM_LLM_CONTEXT_TIMEOUT_MS = 5000
+/** Test T1: the value the test call gives the `{{weave_probe}}` variable in the agent's system prompt. */
+export const T1_PROBE_VALUE = 'weave-probe-ok'
 /** role.txt's convention for a conversation the assistant opens. */
 const OPENING_TRIGGER = 'Begin.'
 
@@ -44,21 +51,26 @@ export interface CustomLlmDeps {
    * `fast` = '1' asks for Opus fast mode (same model, faster output, premium price).
    * `promptCache` = '1' moves the working-memory block behind the history so the history caches.
    */
-  getEnv: () => { enabled?: string; key?: string; boardId?: string; fast?: string; promptCache?: string }
+  getEnv: () => { enabled?: string; key?: string; sessionSecret?: string; fast?: string; promptCache?: string }
   /** Null when the prompt files could not be read: the route answers 503. */
   prompts: VoicePrompts | null
   embedQuery: (text: string, signal: AbortSignal) => Promise<number[]>
   matchNodes: (
-    args: { queryVector: number[]; boardId: string; cap: number },
+    args: { queryVector: number[]; boardId: string; cap: number; excludedNodeIds: string[]; liveNodeIds: string[] | null },
     signal: AbortSignal,
   ) => Promise<NodeRow[]>
-  /** The board owner's deposit corpus. Expected to cache; throws on a read error. */
-  loadDeposits: (boardId: string, signal: AbortSignal) => Promise<DepositRow[]>
+  /** The anchor edge's context for the token's session. Expected to cache per session; throws on a read error. */
+  loadContext: (claims: SessionClaims) => Promise<SessionContext>
+  /** The deposit corpus of the token's user. Expected to cache per session; throws on a read error. */
+  loadDeposits: (claims: SessionClaims) => Promise<DepositRow[]>
   /** POST one Messages request (stream: true) and return the raw response. */
   callAnthropic: (body: Record<string, unknown>, signal: AbortSignal) => Promise<Response>
   memory: MemoryStore
   retrievalTimeoutMs?: number
+  contextTimeoutMs?: number
 }
+
+type PromptContext = Pick<SessionContext, 'connectionContext' | 'nodeContent' | 'recentThinking'>
 
 interface TurnMessage {
   role: 'user' | 'assistant'
@@ -93,23 +105,27 @@ export function readMessages(raw: unknown): { sessionContext: string; history: T
 
 /**
  * Memory is keyed by the user utterances so far, so a turn finds what the
- * turns before it surfaced without ElevenLabs sending a conversation id.
+ * turns before it surfaced. `scope` is the voice session id: the opener
+ * writes under the empty utterance list, which two calls would otherwise share.
  */
-export function memoryKey(boardId: string, userTexts: string[]): string {
-  return createHash('sha256').update(JSON.stringify([boardId, ...userTexts])).digest('hex')
+export function memoryKey(scope: string, userTexts: string[]): string {
+  return createHash('sha256').update(JSON.stringify([scope, ...userTexts])).digest('hex')
 }
 
 /**
- * Stable part first (role, then cadence + the agent's own system prompt),
- * each with a cache breakpoint; the per-turn working-memory block last and
- * unmarked. Same layout as toSystemParam in conversationOrchestrator.ts.
+ * Stable part first (role, then cadence through NODE CONTENT), each with a
+ * cache breakpoint; the per-turn working-memory block last and unmarked. Same
+ * layout as toSystemParam in conversationOrchestrator.ts, and the same text
+ * as the app's buildSystemBlocks: RECENT THINKING is on the opening turn only.
  */
 export function buildSystem(
   prompts: VoicePrompts,
-  opts: { opening: boolean; sessionContext: string; volatile: string },
+  opts: { opening: boolean; context: PromptContext; volatile: string },
 ): Record<string, unknown>[] {
-  const cadence = opts.opening ? prompts.cadenceOpening : prompts.cadenceFollowup
-  const stable = opts.sessionContext ? `${cadence}\n\n---\n\nSESSION CONTEXT\n\n${opts.sessionContext}` : cadence
+  const stable = buildStableBlock(opts.opening ? prompts.cadenceOpening : prompts.cadenceFollowup, {
+    ...opts.context,
+    recentThinking: opts.opening ? opts.context.recentThinking : null,
+  })
   const system: Record<string, unknown>[] = [
     { type: 'text', text: `${prompts.role}\n\n---\n\n`, cache_control: { type: 'ephemeral' } },
     { type: 'text', text: stable, cache_control: { type: 'ephemeral' } },
@@ -133,7 +149,7 @@ const EPHEMERAL = { type: 'ephemeral' }
  */
 export function buildCachedPrompt(
   prompts: VoicePrompts,
-  opts: { opening: boolean; sessionContext: string; volatile: string; history: TurnMessage[] },
+  opts: { opening: boolean; context: PromptContext; volatile: string; history: TurnMessage[] },
 ): { system: Record<string, unknown>[]; messages: Record<string, unknown>[] } {
   const system = buildSystem(prompts, { ...opts, volatile: '' })
   const lastPrior = opts.history.length - 2
@@ -146,9 +162,14 @@ export function buildCachedPrompt(
   return { system, messages }
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
 /**
  * POST /v1/chat/completions. 404 unless CUSTOM_LLM_ENABLED=1; 401 without the
- * shared secret in X-Weave-LLM-Key or as a bearer token.
+ * shared secret in X-Weave-LLM-Key or as a bearer token; 401 without a valid
+ * Weave session token (the X-Weave-Session header, or `weave_session` in the
+ * extra body).
  */
 export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps): void {
   app.post('/v1/chat/completions', async (req, reply) => {
@@ -162,20 +183,51 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
     if (!env.key || !given || !keysMatch(given, env.key)) {
       return reply.code(401).send({ error: 'unauthorized' })
     }
-    if (!env.boardId || !UUID_RE.test(env.boardId)) {
-      return reply.code(500).send({ error: 'CUSTOM_LLM_BOARD_ID not configured' })
-    }
+
+    const body = isRecord(req.body) ? req.body : {}
+    // The agent's own system prompt is no longer part of the Opus prompt: the
+    // edge's context is built here from the token's ids.
+    const { sessionContext: agentPrompt, history } = readMessages(body.messages)
+    // The synthetic opener is not something the user said: it is never a query.
+    const userTexts = history.filter((m) => m.role === 'user' && m.content !== OPENING_TRIGGER).map((m) => m.content)
+    const opening = !history.some((m) => m.role === 'assistant')
+    const session = sessionSecretUsable(env.sessionSecret) ? readSessionToken(req.headers, body, env.sessionSecret) : null
+
+    // Test T1 (docs/reads/elevenlabs-agents-integration.md §1.5): what each
+    // request carries, on every request including the ones refused below and
+    // the speculative ones ElevenLabs cancels. Names and presence only, never
+    // a value.
+    req.log.info(
+      {
+        event: 'custom_llm.request',
+        turn: userTexts.length,
+        opening,
+        messages: history.length,
+        bodyKeys: Object.keys(body).sort(),
+        extraBodyKeys: isRecord(body.elevenlabs_extra_body) ? Object.keys(body.elevenlabs_extra_body).sort() : null,
+        headerNames: Object.keys(req.headers).sort(),
+        sessionHeader: req.headers['x-weave-session'] !== undefined,
+        conversationHeader: req.headers['x-el-conversation'] !== undefined,
+        probe: agentPrompt.includes(T1_PROBE_VALUE) ? 'resolved' : agentPrompt.includes('weave_probe') ? 'unresolved' : 'absent',
+        token: session?.status ?? 'no_secret',
+        tokenRoute: session?.route ?? null,
+      },
+      'custom_llm.request',
+    )
+
+    if (!session) return reply.code(500).send({ error: 'VOICE_SESSION_SECRET not configured' })
+    if (!session.claims) return reply.code(401).send({ error: 'invalid session token' })
     if (!deps.prompts) return reply.code(503).send({ error: 'voice prompts unavailable' })
-    const boardId = env.boardId
+    const claims = session.claims
+    const boardId = claims.boardId
     const prompts = deps.prompts
 
-    const { sessionContext, history } = readMessages((req.body as { messages?: unknown } | null)?.messages)
     if (history[history.length - 1]?.role !== 'user') {
       return reply.code(400).send({ error: 'the last message must be a user message' })
     }
-    // The synthetic opener is not something the user said: it is never a query.
-    const userTexts = history.filter((m) => m.role === 'user' && m.content !== OPENING_TRIGGER).map((m) => m.content)
     const latest = history[history.length - 1]?.content === OPENING_TRIGGER ? undefined : userTexts[userTexts.length - 1]
+    // The call's first request: nobody has spoken and there is nothing to embed.
+    const isOpener = !latest && userTexts.length === 0
 
     // Abort retrieval and the Opus stream when ElevenLabs hangs up (barge-in).
     const abort = new AbortController()
@@ -183,39 +235,69 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
       if (!reply.raw.writableFinished) abort.abort()
     })
 
+    let context: SessionContext
+    try {
+      context = await withTimeout(deps.contextTimeoutMs ?? CUSTOM_LLM_CONTEXT_TIMEOUT_MS, () => deps.loadContext(claims))
+    } catch (err) {
+      req.log.error({ event: 'custom_llm.error', phase: 'context', sessionId: claims.sessionId, err: String(err) }, 'custom_llm.error')
+      return reply.code(503).send({ error: 'session context unavailable' })
+    }
+
     // --- retrieval ---------------------------------------------------------
-    const prior = deps.memory.get(memoryKey(boardId, userTexts.slice(0, -1))) ?? EMPTY_MEMORY
+    // The opener starts from nothing: its own key is the one a restart of it would read back.
+    const prior = isOpener ? EMPTY_MEMORY : (deps.memory.get(memoryKey(claims.sessionId, userTexts.slice(0, -1))) ?? EMPTY_MEMORY)
     const timeoutMs = deps.retrievalTimeoutMs ?? CUSTOM_LLM_RETRIEVAL_TIMEOUT_MS
     const failures: string[] = []
+    const bounded = <T>(name: string, fallback: T, fn: (signal: AbortSignal) => Promise<T>): Promise<T> =>
+      withTimeout(timeoutMs, (signal) => fn(AbortSignal.any([signal, abort.signal]))).catch((err: unknown) => {
+        failures.push(`${name}: ${err instanceof Error ? err.message || err.constructor.name : String(err)}`)
+        return fallback
+      })
+    // The anchor edge's endpoints and neighbours are already on screen; deleted nodes' embeddings are dropped.
+    const nodeBand = (queryVector: number[]) =>
+      bounded('nodes', [] as NodeRow[], (signal) =>
+        deps.matchNodes(
+          { queryVector, boardId, cap: NODE_K, excludedNodeIds: context.excludedNodeIds, liveNodeIds: context.liveNodeIds },
+          signal,
+        ),
+      )
     let userVector: number[] | null = null
+    let queryVector: number[] | null = null
     let nodeRows: NodeRow[] = []
     let deposits: DepositRow[] = []
     let embedMs: number | null = null
     if (latest) {
-      const bounded = <T>(name: string, fallback: T, fn: (signal: AbortSignal) => Promise<T>): Promise<T> =>
-        withTimeout(timeoutMs, (signal) => fn(AbortSignal.any([signal, abort.signal]))).catch((err: unknown) => {
-          failures.push(`${name}: ${err instanceof Error ? err.message || err.constructor.name : String(err)}`)
-          return fallback
-        })
       // The deposit corpus does not depend on the embedding; start both at once.
-      const corpus = bounded('deposits', [] as DepositRow[], (signal) => deps.loadDeposits(boardId, signal))
+      const corpus = bounded('deposits', [] as DepositRow[], () => deps.loadDeposits(claims))
       userVector = await bounded('embed', null as number[] | null, (signal) => deps.embedQuery(latest, signal))
       embedMs = Date.now() - receivedAt
       if (userVector) {
-        const queryVector = blendQueryVectors(userVector, prior.lastUserVector)
-        nodeRows = await bounded('nodes', [] as NodeRow[], (signal) =>
-          deps.matchNodes({ queryVector, boardId, cap: NODE_K }, signal),
-        )
+        queryVector = blendQueryVectors(userVector, prior.lastUserVector)
+        nodeRows = await nodeBand(queryVector)
         deposits = rankDeposits(await corpus, queryVector)
       }
+    } else if (isOpener && context.edgeVector) {
+      // The app's opener: the query is the anchor edge's stored embedding, no embed call.
+      queryVector = context.edgeVector
+      nodeRows = await nodeBand(queryVector)
     }
     const plan = planTurn(prior, nodeRows, deposits, userVector)
-    if (latest) deps.memory.set(memoryKey(boardId, userTexts), plan.next)
+    const key = memoryKey(claims.sessionId, userTexts)
+    if (latest) deps.memory.set(key, plan.next)
+    else if (isOpener && queryVector) {
+      deps.memory.set(key, plan.next)
+      // As in the app, the opener does not wait for the deposit corpus: deposits
+      // only ever surface from the next turn on, so they join its memory behind it.
+      const vector = queryVector
+      deps.loadDeposits(claims).then(
+        (rows) => deps.memory.set(key, planTurn(prior, nodeRows, rankDeposits(rows, vector), null).next),
+        () => {},
+      )
+    }
     const retrievalMs = Date.now() - receivedAt
     if (abort.signal.aborted) return reply
 
     // --- Opus --------------------------------------------------------------
-    const opening = !history.some((m) => m.role === 'assistant')
     const promptCache = env.promptCache === '1'
     const request = {
       model: CUSTOM_LLM_MODEL,
@@ -223,8 +305,8 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
       thinking: { type: 'adaptive' },
       output_config: { effort: 'low' },
       ...(promptCache
-        ? buildCachedPrompt(prompts, { opening, sessionContext, volatile: plan.volatile, history })
-        : { system: buildSystem(prompts, { opening, sessionContext, volatile: plan.volatile }), messages: history }),
+        ? buildCachedPrompt(prompts, { opening, context, volatile: plan.volatile, history })
+        : { system: buildSystem(prompts, { opening, context, volatile: plan.volatile }), messages: history }),
       stream: true,
     }
     let fast = env.fast === '1'
@@ -300,8 +382,12 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
         fast,
         promptCache,
         boardId,
+        sessionId: claims.sessionId,
+        edgeId: claims.edgeId,
+        tokenRoute: session.route,
         turn: userTexts.length,
         opening,
+        openerQuery: isOpener ? queryVector !== null : undefined,
         embedMs,
         retrievalMs,
         firstDeltaMs,
