@@ -52,6 +52,18 @@ export interface TurnMemory {
 
 export const EMPTY_MEMORY: TurnMemory = { bullets: [], seenNodes: [], seenDeposits: [], lastUserVector: null }
 
+const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every((v) => typeof v === 'string')
+
+/** A TurnMemory read back from storage; null unless every field has its shape. */
+export function parseTurnMemory(value: unknown): TurnMemory | null {
+  if (typeof value !== 'object' || value === null) return null
+  const { bullets, seenNodes, seenDeposits, lastUserVector } = value as Record<string, unknown>
+  const vector = lastUserVector ?? null
+  if (!isStrings(bullets) || !isStrings(seenNodes) || !isStrings(seenDeposits)) return null
+  if (vector !== null && !(Array.isArray(vector) && vector.every((n) => typeof n === 'number'))) return null
+  return { bullets, seenNodes, seenDeposits, lastUserVector: vector as number[] | null }
+}
+
 /** Recency-weighted blend of this and the prior user-utterance embedding; current alone when there is no usable prior. */
 export function blendQueryVectors(current: number[], prior: number[] | null): number[] {
   if (!prior || prior.length !== current.length) return current

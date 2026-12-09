@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { parseStoredEmbedding, type DepositRow, type TurnMemory } from './retrieval.js'
-import type { CustomLlmDeps, MemoryStore, VoicePrompts } from './route.js'
+import { parseStoredEmbedding, parseTurnMemory, type DepositRow, type TurnMemory } from './retrieval.js'
+import type { CustomLlmDeps, MemoryStore, SharedMemoryStore, VoicePrompts } from './route.js'
 import {
   assembleEdgeContext,
   clientNodeId,
@@ -34,7 +34,8 @@ export function loadVoicePrompts(dir: URL = VOICE_PROMPTS_DIR): VoicePrompts | n
 
 /**
  * In-process working memory between turns of a call. Lost on a restart and
- * not shared between machines: a miss degrades to an empty memory.
+ * not shared between machines, so it is the fallback behind
+ * supabaseMemoryStore, not the record. A miss in both is an empty memory.
  */
 export function createMemoryStore(ttlMs = 30 * 60 * 1000, maxEntries = 500): MemoryStore {
   const entries = new Map<string, { memory: TurnMemory; expiresAt: number }>()
@@ -52,6 +53,44 @@ export function createMemoryStore(ttlMs = 30 * 60 * 1000, maxEntries = 500): Mem
         if (oldest.done) break
         entries.delete(oldest.value)
       }
+    },
+  }
+}
+
+export const WORKING_MEMORY_TABLE = 'voice_working_memory'
+
+/**
+ * Working memory in Supabase (migration 046), so a call's turns find each
+ * other on either Fly machine and across a restart. One row per
+ * (session, memory key); the service-role client is the only reader and
+ * writer. Every method throws on an error: the route falls back to the
+ * in-process store.
+ */
+export function supabaseMemoryStore(client: SupabaseClient): SharedMemoryStore {
+  return {
+    async get(sessionId, key, signal) {
+      const { data, error } = await client
+        .from(WORKING_MEMORY_TABLE)
+        .select('memory')
+        .eq('session_id', sessionId)
+        .eq('memory_key', key)
+        .abortSignal(signal)
+        .maybeSingle()
+      if (error) throw new Error(`${WORKING_MEMORY_TABLE}: ${error.message}`)
+      return parseTurnMemory((data as { memory?: unknown } | null)?.memory)
+    },
+    async put({ sessionId, key, userTurn, memory }) {
+      const { error } = await client
+        .from(WORKING_MEMORY_TABLE)
+        .upsert(
+          { session_id: sessionId, memory_key: key, user_turn: userTurn, memory, updated_at: new Date().toISOString() },
+          { onConflict: 'session_id,memory_key' },
+        )
+      if (error) throw new Error(`${WORKING_MEMORY_TABLE}: ${error.message}`)
+    },
+    async prune(sessionId, beforeTurn) {
+      const { error } = await client.from(WORKING_MEMORY_TABLE).delete().eq('session_id', sessionId).lt('user_turn', beforeTurn)
+      if (error) throw new Error(`${WORKING_MEMORY_TABLE}: ${error.message}`)
     },
   }
 }

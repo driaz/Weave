@@ -27,7 +27,7 @@ import { createDepositGenerator } from './deposits/generateDeposits.js'
 import { depositsEnabled, registerVoiceDepositsRoute } from './deposits/depositsRoute.js'
 import { createDepositSweep } from './deposits/depositsSweep.js'
 import { registerCustomLlmRoute } from './customLlm/route.js'
-import { createMemoryStore, loadVoicePrompts, supabaseSessionReads } from './customLlm/deps.js'
+import { createMemoryStore, loadVoicePrompts, supabaseMemoryStore, supabaseSessionReads } from './customLlm/deps.js'
 import { sessionSecretUsable } from './customLlm/sessionToken.js'
 import { pipelineIsAgents, registerVoiceAgentTokenRoute } from './voiceAgentToken.js'
 import { supabaseOwnershipReads } from './voiceAgentTokenDeps.js'
@@ -399,7 +399,8 @@ registerAgentRecallRoute(app, {
 // ElevenLabs Agents custom LLM (off unless CUSTOM_LLM_ENABLED=1). Its own
 // route: the voice path above (/api/claude, /api/tts-stream) is untouched.
 // The board, anchor edge and user of a call come from the Weave session token
-// on each request, signed with VOICE_SESSION_SECRET.
+// on each request, signed with VOICE_SESSION_SECRET. Working memory between
+// turns is in voice_working_memory, with this process's own copy as the fallback.
 const customLlmEnv = () => ({
   enabled: process.env.CUSTOM_LLM_ENABLED,
   key: process.env.CUSTOM_LLM_KEY,
@@ -426,6 +427,8 @@ registerCustomLlmRoute(app, {
       signal,
     }),
   memory: createMemoryStore(),
+  // Both machines read and write the same rows (migration 046).
+  sharedMemory: supabaseMemoryStore(admin),
 })
 
 // What the app asks on Speak: which voice pipeline to run, with the

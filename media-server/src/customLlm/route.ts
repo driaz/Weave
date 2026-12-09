@@ -46,6 +46,18 @@ export interface MemoryStore {
   set: (key: string, memory: TurnMemory) => void
 }
 
+/**
+ * Working memory that every machine reaches (migration 046). A row belongs
+ * to a session and to the same key as MemoryStore; `userTurn` is how many
+ * user utterances it covers. Each method rejects on a failure.
+ */
+export interface SharedMemoryStore {
+  get: (sessionId: string, key: string, signal: AbortSignal) => Promise<TurnMemory | null>
+  put: (row: { sessionId: string; key: string; userTurn: number; memory: TurnMemory }) => Promise<void>
+  /** Delete the session's rows that cover fewer than `beforeTurn` user utterances. */
+  prune: (sessionId: string, beforeTurn: number) => Promise<void>
+}
+
 export interface CustomLlmDeps {
   /**
    * `fast` = '1' asks for Opus fast mode (same model, faster output, premium price).
@@ -65,7 +77,10 @@ export interface CustomLlmDeps {
   loadDeposits: (claims: SessionClaims) => Promise<DepositRow[]>
   /** POST one Messages request (stream: true) and return the raw response. */
   callAnthropic: (body: Record<string, unknown>, signal: AbortSignal) => Promise<Response>
+  /** This process's own memory: what a turn falls back to when the shared store has nothing or fails. */
   memory: MemoryStore
+  /** Read first when present. Without it the route runs on `memory` alone. */
+  sharedMemory?: SharedMemoryStore
   retrievalTimeoutMs?: number
   contextTimeoutMs?: number
 }
@@ -107,6 +122,9 @@ export function readMessages(raw: unknown): { sessionContext: string; history: T
  * Memory is keyed by the user utterances so far, so a turn finds what the
  * turns before it surfaced. `scope` is the voice session id: the opener
  * writes under the empty utterance list, which two calls would otherwise share.
+ * ElevenLabs restarts a turn's request as the user keeps talking; each restart
+ * has its own utterance text and so its own key, and the next turn reads the
+ * one whose text matches its history. A cancelled request cannot touch that.
  */
 export function memoryKey(scope: string, userTexts: string[]): string {
   return createHash('sha256').update(JSON.stringify([scope, ...userTexts])).digest('hex')
@@ -244,8 +262,6 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
     }
 
     // --- retrieval ---------------------------------------------------------
-    // The opener starts from nothing: its own key is the one a restart of it would read back.
-    const prior = isOpener ? EMPTY_MEMORY : (deps.memory.get(memoryKey(claims.sessionId, userTexts.slice(0, -1))) ?? EMPTY_MEMORY)
     const timeoutMs = deps.retrievalTimeoutMs ?? CUSTOM_LLM_RETRIEVAL_TIMEOUT_MS
     const failures: string[] = []
     const bounded = <T>(name: string, fallback: T, fn: (signal: AbortSignal) => Promise<T>): Promise<T> =>
@@ -261,6 +277,31 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
           signal,
         ),
       )
+    // What the turns before this one left. The shared store is read first, so
+    // it does not matter which machine served them; this process's own copy
+    // covers a miss or a failure there. The opener starts from nothing: its
+    // own key is the one a restart of it would read back.
+    let memorySource: 'shared' | 'local' | 'none' = 'none'
+    let memoryReadMs: number | null = null
+    const loadPrior = async (): Promise<TurnMemory> => {
+      if (isOpener) return EMPTY_MEMORY
+      const priorKey = memoryKey(claims.sessionId, userTexts.slice(0, -1))
+      const shared = deps.sharedMemory
+      if (shared) {
+        const startedAt = Date.now()
+        const row = await bounded('memory', null as TurnMemory | null, (signal) => shared.get(claims.sessionId, priorKey, signal))
+        memoryReadMs = Date.now() - startedAt
+        if (row) {
+          memorySource = 'shared'
+          return row
+        }
+      }
+      const local = deps.memory.get(priorKey)
+      if (local) memorySource = 'local'
+      return local ?? EMPTY_MEMORY
+    }
+    // Started now, awaited beside the embedding: the read costs the turn no extra step.
+    const priorLoading = loadPrior()
     let userVector: number[] | null = null
     let queryVector: number[] | null = null
     let nodeRows: NodeRow[] = []
@@ -272,7 +313,7 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
       userVector = await bounded('embed', null as number[] | null, (signal) => deps.embedQuery(latest, signal))
       embedMs = Date.now() - receivedAt
       if (userVector) {
-        queryVector = blendQueryVectors(userVector, prior.lastUserVector)
+        queryVector = blendQueryVectors(userVector, (await priorLoading).lastUserVector)
         nodeRows = await nodeBand(queryVector)
         deposits = rankDeposits(await corpus, queryVector)
       }
@@ -281,16 +322,48 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
       queryVector = context.edgeVector
       nodeRows = await nodeBand(queryVector)
     }
+    const prior = await priorLoading
     const plan = planTurn(prior, nodeRows, deposits, userVector)
     const key = memoryKey(claims.sessionId, userTexts)
-    if (latest) deps.memory.set(key, plan.next)
+    // The shared write is not awaited: the next turn is seconds away. A request
+    // ElevenLabs has already cancelled leaves it out. One write at a time, so
+    // the opener's second one cannot land before its first.
+    let memoryWrite: 'ok' | 'failed' | 'pending' | 'skipped' | undefined
+    let writing: Promise<unknown> = Promise.resolve()
+    const remember = (memory: TurnMemory) => {
+      deps.memory.set(key, memory)
+      const shared = deps.sharedMemory
+      if (!shared) return
+      if (abort.signal.aborted) {
+        memoryWrite ??= 'skipped'
+        return
+      }
+      memoryWrite = 'pending'
+      const userTurn = userTexts.length
+      const failed = (phase: string) => (err: unknown) =>
+        req.log.error({ event: 'custom_llm.error', phase, sessionId: claims.sessionId, turn: userTurn, err: String(err) }, 'custom_llm.error')
+      writing = writing
+        .then(() => shared.put({ sessionId: claims.sessionId, key, userTurn, memory }))
+        .then(
+          () => {
+            memoryWrite = 'ok'
+            // The turn before this one stays: a restart of this turn still reads it.
+            if (userTurn >= 2) return shared.prune(claims.sessionId, userTurn - 1).catch(failed('memory.prune'))
+          },
+          (err: unknown) => {
+            memoryWrite = 'failed'
+            failed('memory.write')(err)
+          },
+        )
+    }
+    if (latest) remember(plan.next)
     else if (isOpener && queryVector) {
-      deps.memory.set(key, plan.next)
+      remember(plan.next)
       // As in the app, the opener does not wait for the deposit corpus: deposits
       // only ever surface from the next turn on, so they join its memory behind it.
       const vector = queryVector
       deps.loadDeposits(claims).then(
-        (rows) => deps.memory.set(key, planTurn(prior, nodeRows, rankDeposits(rows, vector), null).next),
+        (rows) => remember(planTurn(prior, nodeRows, rankDeposits(rows, vector), null).next),
         () => {},
       )
     }
@@ -401,6 +474,9 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
         cacheCreationInputTokens,
         cacheReadInputTokens,
         retrievalFailures: failures,
+        memorySource,
+        memoryReadMs,
+        memoryWrite,
         ...plan.counts,
         textChars: summary.textChars,
         stopReason: summary.stopReason,
