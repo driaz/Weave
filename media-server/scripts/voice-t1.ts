@@ -17,7 +17,11 @@
  *   - dynamic variable weave_probe            (route A, {{weave_probe}} in the agent's prompt)
  * and sends "Begin." as soon as it connects (U6). What reached the endpoint is
  * in the Fly log's custom_llm.request lines; what the browser saw is printed
- * here when the call ends. Nothing is written to Supabase, and no token is printed.
+ * here when the call ends. The script writes nothing to Supabase and prints no
+ * token. The endpoint keeps the call's working memory in voice_working_memory,
+ * which needs a real voice session: pass one of your own as T1_SESSION_ID to
+ * exercise the table. Without it the session id is random, the endpoint's
+ * writes are refused by the foreign key, and it runs on its in-process memory.
  */
 import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
