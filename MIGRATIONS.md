@@ -128,7 +128,9 @@ When bootstrapping a new Supabase project, apply these in order. The pgvector ex
 
 > **Apply status — 046 (voice working memory):**
 >
-> - **Not applied anywhere yet (2026-12-09).** In the cloud session the migration and `scripts/046_check_voice_working_memory.sql` were run on a local PostgreSQL 16 scratch database with a stand-in `voice_sessions` table and stand-in `authenticated`, `service_role` and `weave_readonly` roles: the migration applied, the check passed and left no rows, and the role guard created `readonly_audit_select`. Not exercised there: Supabase's real role grants and PostgREST.
+> - **Weave-Dev (2026-12-09):** Applied by the owner via `supabase db push` from the PR branch, run from the repo root. `scripts/046_check_voice_working_memory.sql` then run in the dev SQL Editor: "Success. No rows returned", so every assertion passed, including the ones a cloud session could not run against Supabase's real roles (`authenticated` reads and writes nothing, `service_role` writes). _Provenance:_ owner-stated in the session.
+> - **Weave-Prod:** not applied yet.
+> - **Before that, in the cloud session:** the migration and `scripts/046_check_voice_working_memory.sql` were run on a local PostgreSQL 16 scratch database with a stand-in `voice_sessions` table and stand-in `authenticated`, `service_role` and `weave_readonly` roles: the migration applied, the check passed and left no rows, and the role guard created `readonly_audit_select`. Not exercised there: Supabase's real role grants and PostgREST.
 > - **Order:** dev push → `scripts/046_check_voice_working_memory.sql` on dev → prod push → merge the PR (merging deploys the media server) → regenerate `src/types/database.ts`. The endpoint falls back to its in-process memory while the table is missing, so a deploy ahead of the push degrades to the old behaviour instead of failing.
 
 ## Deferred cutovers tracked in migration comments
