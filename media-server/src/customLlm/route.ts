@@ -81,6 +81,8 @@ export interface CustomLlmDeps {
   memory: MemoryStore
   /** Read first when present. Without it the route runs on `memory` alone. */
   sharedMemory?: SharedMemoryStore
+  /** Called on each request of a real call, so the database path stays warm between turns (keepWarm.ts). */
+  keepWarm?: () => void
   retrievalTimeoutMs?: number
   contextTimeoutMs?: number
 }
@@ -239,6 +241,7 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
     const claims = session.claims
     const boardId = claims.boardId
     const prompts = deps.prompts
+    deps.keepWarm?.()
 
     if (history[history.length - 1]?.role !== 'user') {
       return reply.code(400).send({ error: 'the last message must be a user message' })
@@ -254,12 +257,16 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
     })
 
     let context: SessionContext
+    const contextStartedAt = Date.now()
     try {
       context = await withTimeout(deps.contextTimeoutMs ?? CUSTOM_LLM_CONTEXT_TIMEOUT_MS, () => deps.loadContext(claims))
     } catch (err) {
       req.log.error({ event: 'custom_llm.error', phase: 'context', sessionId: claims.sessionId, err: String(err) }, 'custom_llm.error')
       return reply.code(503).send({ error: 'session context unavailable' })
     }
+
+    // Near zero once the session's context is cached; a machine's first request of a call pays for the load.
+    const contextMs = Date.now() - contextStartedAt
 
     // --- retrieval ---------------------------------------------------------
     const timeoutMs = deps.retrievalTimeoutMs ?? CUSTOM_LLM_RETRIEVAL_TIMEOUT_MS
@@ -270,13 +277,18 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
         return fallback
       })
     // The anchor edge's endpoints and neighbours are already on screen; deleted nodes' embeddings are dropped.
-    const nodeBand = (queryVector: number[]) =>
-      bounded('nodes', [] as NodeRow[], (signal) =>
+    let nodesMs: number | null = null
+    const nodeBand = async (queryVector: number[]) => {
+      const startedAt = Date.now()
+      const rows = await bounded('nodes', [] as NodeRow[], (signal) =>
         deps.matchNodes(
           { queryVector, boardId, cap: NODE_K, excludedNodeIds: context.excludedNodeIds, liveNodeIds: context.liveNodeIds },
           signal,
         ),
       )
+      nodesMs = Date.now() - startedAt
+      return rows
+    }
     // What the turns before this one left. The shared store is read first, so
     // it does not matter which machine served them; this process's own copy
     // covers a miss or a failure there. The opener starts from nothing: its
@@ -461,7 +473,9 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
         turn: userTexts.length,
         opening,
         openerQuery: isOpener ? queryVector !== null : undefined,
+        contextMs,
         embedMs,
+        nodesMs,
         retrievalMs,
         firstDeltaMs,
         firstDeltaType,
