@@ -27,7 +27,8 @@ import { createDepositGenerator } from './deposits/generateDeposits.js'
 import { depositsEnabled, registerVoiceDepositsRoute } from './deposits/depositsRoute.js'
 import { createDepositSweep } from './deposits/depositsSweep.js'
 import { registerCustomLlmRoute } from './customLlm/route.js'
-import { createMemoryStore, loadVoicePrompts, supabaseMemoryStore, supabaseSessionReads } from './customLlm/deps.js'
+import { WORKING_MEMORY_TABLE, createMemoryStore, loadVoicePrompts, supabaseMemoryStore, supabaseSessionReads } from './customLlm/deps.js'
+import { createKeepWarm, keepWarmIntervalMs } from './customLlm/keepWarm.js'
 import { sessionSecretUsable } from './customLlm/sessionToken.js'
 import { pipelineIsAgents, registerVoiceAgentTokenRoute } from './voiceAgentToken.js'
 import { supabaseOwnershipReads } from './voiceAgentTokenDeps.js'
@@ -429,6 +430,12 @@ registerCustomLlmRoute(app, {
   memory: createMemoryStore(),
   // Both machines read and write the same rows (migration 046).
   sharedMemory: supabaseMemoryStore(admin),
+  // A small read every 20 s while a call is live, so a turn's first database
+  // call is not a cold one. CUSTOM_LLM_KEEP_WARM_MS changes the interval; 0 turns it off.
+  keepWarm: createKeepWarm(
+    async () => void (await admin.from(WORKING_MEMORY_TABLE).select('session_id').limit(1)),
+    keepWarmIntervalMs(process.env.CUSTOM_LLM_KEEP_WARM_MS),
+  ),
 })
 
 // What the app asks on Speak: which voice pipeline to run, with the
@@ -456,6 +463,7 @@ app.log.info(
     prompts: voicePrompts !== null,
     pipeline: pipelineIsAgents(voiceAgentEnv().pipeline) ? 'agents' : 'app',
     agentId: Boolean(voiceAgentEnv().agentId),
+    keepWarmMs: keepWarmIntervalMs(process.env.CUSTOM_LLM_KEEP_WARM_MS),
   },
   'custom llm config',
 )
