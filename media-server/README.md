@@ -165,6 +165,38 @@ its logic through `src/deposits/core.mjs`: read transcript → one model call
   `detail`) and one structured log line (`deposits.fire`, `deposits.written`,
   `deposits.skipped_*`, `deposits.failed`, `deposits.sweep`).
 
+## Agents session records
+
+A voice call on ElevenLabs Agents (the media server is its custom LLM,
+`src/customLlm/`) leaves the same records an app call does, written by the
+server (`src/agentSessions/`, migration 047). The client still creates the
+`voice_sessions` row with `create_voice_session`.
+
+- **Label:** `/api/voice-agent-token` sets `pipeline = 'agents'` and the
+  ElevenLabs conversation id on the row when it mints. If it cannot, it
+  answers `pipeline: "app"` (`reason: "stamp_failed"`). On the signed-URL
+  fallback the mint returns no id; the endpoint takes it from the
+  `X-EL-Conversation` header of a token-verified request.
+- **Per turn:** the endpoint appends one `custom_llm.turn` entry (and
+  `custom_llm.error` entries) to `voice_sessions.processing_log` through
+  `append_voice_session_processing_log`, without waiting.
+- **End:** the client POSTs `/api/voice-session-end` `{ voice_session_id }`
+  with the user's JWT at hang-up. The server answers 202 and, in the
+  background, reads the conversation from ElevenLabs
+  (`GET /v1/convai/conversations/{id}`), writes `voice_utterances`, appends a
+  `voice.agents.session_ended` entry holding ElevenLabs' own termination
+  reason, sets `ended_at` and `end_reason`, deletes the session's
+  `voice_working_memory` rows, starts deposits and fills embeddings.
+- **Sweep:** every 2 minutes each machine does the same for Agents sessions
+  the client never closed (a closed tab). A session whose conversation never
+  becomes readable is ended as `error` after 60 minutes.
+- **Never twice:** utterances are written only when the session has none,
+  the end entry only when the log has none, `ended_at` only when null.
+- **Switches:** none of its own. `CUSTOM_LLM_ENABLED` and `VOICE_PIPELINE`
+  decide whether an Agents call can start; the end route and the sweep stay
+  on so a call that started is always closed, and they act only on rows
+  labelled `agents`.
+
 ## Scaling considerations
 
 Levers to revisit when load grows past one user dropping the occasional video.

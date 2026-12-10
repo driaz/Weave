@@ -14,6 +14,7 @@ import {
 } from './retrieval.js'
 import { buildStableBlock, type SessionContext } from './sessionContext.js'
 import { readSessionToken, sessionSecretUsable, type SessionClaims } from './sessionToken.js'
+import type { SessionRecorder } from '../agentSessions/sessionLog.js'
 
 // An OpenAI-compatible chat-completions endpoint for an ElevenLabs Agents
 // custom LLM. ElevenLabs owns STT, turn detection, barge-in and TTS; this
@@ -32,6 +33,8 @@ export const CUSTOM_LLM_RETRIEVAL_TIMEOUT_MS = 2000
 export const CUSTOM_LLM_CONTEXT_TIMEOUT_MS = 5000
 /** Test T1: the value the test call gives the `{{weave_probe}}` variable in the agent's system prompt. */
 export const T1_PROBE_VALUE = 'weave-probe-ok'
+/** The request header the agent binds to ElevenLabs' `system__conversation_id`. */
+export const CONVERSATION_HEADER = 'x-el-conversation'
 /** role.txt's convention for a conversation the assistant opens. */
 const OPENING_TRIGGER = 'Begin.'
 
@@ -83,6 +86,12 @@ export interface CustomLlmDeps {
   sharedMemory?: SharedMemoryStore
   /** Called on each request of a real call, so the database path stays warm between turns (keepWarm.ts). */
   keepWarm?: () => void
+  /**
+   * The session row's own record of the call (migration 047): each turn's
+   * timings and errors in processing_log, and the conversation id. Its
+   * methods return at once and never throw; no turn waits on them.
+   */
+  records?: SessionRecorder
   retrievalTimeoutMs?: number
   contextTimeoutMs?: number
 }
@@ -227,7 +236,7 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
         extraBodyKeys: isRecord(body.elevenlabs_extra_body) ? Object.keys(body.elevenlabs_extra_body).sort() : null,
         headerNames: Object.keys(req.headers).sort(),
         sessionHeader: req.headers['x-weave-session'] !== undefined,
-        conversationHeader: req.headers['x-el-conversation'] !== undefined,
+        conversationHeader: req.headers[CONVERSATION_HEADER] !== undefined,
         probe: agentPrompt.includes(T1_PROBE_VALUE) ? 'resolved' : agentPrompt.includes('weave_probe') ? 'unresolved' : 'absent',
         token: session?.status ?? 'no_secret',
         tokenRoute: session?.route ?? null,
@@ -242,6 +251,20 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
     const boardId = claims.boardId
     const prompts = deps.prompts
     deps.keepWarm?.()
+    // One id per request, shared by this request's log line and its processing_log entry.
+    const requestId = randomUUID()
+    deps.records?.seeConversation(claims.sessionId, req.headers[CONVERSATION_HEADER])
+    /** A custom_llm.error line, and the same on the session row. */
+    const logError = (detail: Record<string, unknown>) => {
+      req.log.error({ event: 'custom_llm.error', ...detail }, 'custom_llm.error')
+      deps.records?.log(claims.sessionId, {
+        phase: 'custom_llm.error',
+        outcome: 'failed',
+        detail: { turn: userTexts.length, ...detail },
+        correlationId: requestId,
+        parentCorrelationId: claims.sessionId,
+      })
+    }
 
     if (history[history.length - 1]?.role !== 'user') {
       return reply.code(400).send({ error: 'the last message must be a user message' })
@@ -261,7 +284,7 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
     try {
       context = await withTimeout(deps.contextTimeoutMs ?? CUSTOM_LLM_CONTEXT_TIMEOUT_MS, () => deps.loadContext(claims))
     } catch (err) {
-      req.log.error({ event: 'custom_llm.error', phase: 'context', sessionId: claims.sessionId, err: String(err) }, 'custom_llm.error')
+      logError({ phase: 'context', sessionId: claims.sessionId, err: String(err) })
       return reply.code(503).send({ error: 'session context unavailable' })
     }
 
@@ -352,8 +375,7 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
       }
       memoryWrite = 'pending'
       const userTurn = userTexts.length
-      const failed = (phase: string) => (err: unknown) =>
-        req.log.error({ event: 'custom_llm.error', phase, sessionId: claims.sessionId, turn: userTurn, err: String(err) }, 'custom_llm.error')
+      const failed = (phase: string) => (err: unknown) => logError({ phase, sessionId: claims.sessionId, turn: userTurn, err: String(err) })
       writing = writing
         .then(() => shared.put({ sessionId: claims.sessionId, key, userTurn, memory }))
         .then(
@@ -407,12 +429,12 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
       }
     } catch (err) {
       if (abort.signal.aborted) return reply
-      req.log.error({ event: 'custom_llm.error', phase: 'anthropic.fetch', err: String(err) }, 'custom_llm.error')
+      logError({ phase: 'anthropic.fetch', err: String(err) })
       return reply.code(502).send({ error: 'upstream request failed' })
     }
     if (!upstream.ok || !upstream.body) {
       const detail = (await upstream.text().catch(() => '')).slice(0, 500)
-      req.log.error({ event: 'custom_llm.error', phase: 'anthropic.status', status: upstream.status, detail }, 'custom_llm.error')
+      logError({ phase: 'anthropic.status', status: upstream.status, detail })
       return reply.code(502).send({ error: 'upstream request failed' })
     }
 
@@ -423,7 +445,7 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
     })
-    const meta = { id: `chatcmpl-${randomUUID()}`, model: CUSTOM_LLM_MODEL, created: Math.floor(receivedAt / 1000) }
+    const meta = { id: `chatcmpl-${requestId}`, model: CUSTOM_LLM_MODEL, created: Math.floor(receivedAt / 1000) }
     const summary: StreamSummary = { usage: {}, stopReason: null, textChars: 0 }
     let firstDeltaMs: number | null = null
     let firstDeltaType: string | null = null
@@ -460,45 +482,50 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
     const tokens = (field: string) => (typeof summary.usage[field] === 'number' ? (summary.usage[field] as number) : 0)
     const cacheCreationInputTokens = tokens('cache_creation_input_tokens')
     const cacheReadInputTokens = tokens('cache_read_input_tokens')
-    req.log[outcome === 'error' ? 'error' : 'info'](
-      {
-        event: 'custom_llm.turn',
-        outcome,
-        fast,
-        promptCache,
-        boardId,
-        sessionId: claims.sessionId,
-        edgeId: claims.edgeId,
-        tokenRoute: session.route,
-        turn: userTexts.length,
-        opening,
-        openerQuery: isOpener ? queryVector !== null : undefined,
-        contextMs,
-        embedMs,
-        nodesMs,
-        retrievalMs,
-        firstDeltaMs,
-        firstDeltaType,
-        firstTokenMs,
-        opusFirstDeltaMs,
-        opusFirstTextMs,
-        streamEndMs: Date.now() - receivedAt,
-        // Total prompt size: Anthropic's input_tokens counts only the uncached part.
-        inputTokens: tokens('input_tokens') + cacheCreationInputTokens + cacheReadInputTokens,
-        cacheCreationInputTokens,
-        cacheReadInputTokens,
-        retrievalFailures: failures,
-        memorySource,
-        memoryReadMs,
-        memoryWrite,
-        ...plan.counts,
-        textChars: summary.textChars,
-        stopReason: summary.stopReason,
-        usage: summary.usage,
-        streamError,
-      },
-      'custom_llm.turn',
-    )
+    const turn = {
+      outcome,
+      fast,
+      promptCache,
+      boardId,
+      sessionId: claims.sessionId,
+      edgeId: claims.edgeId,
+      tokenRoute: session.route,
+      turn: userTexts.length,
+      opening,
+      openerQuery: isOpener ? queryVector !== null : undefined,
+      contextMs,
+      embedMs,
+      nodesMs,
+      retrievalMs,
+      firstDeltaMs,
+      firstDeltaType,
+      firstTokenMs,
+      opusFirstDeltaMs,
+      opusFirstTextMs,
+      streamEndMs: Date.now() - receivedAt,
+      // Total prompt size: Anthropic's input_tokens counts only the uncached part.
+      inputTokens: tokens('input_tokens') + cacheCreationInputTokens + cacheReadInputTokens,
+      cacheCreationInputTokens,
+      cacheReadInputTokens,
+      retrievalFailures: failures,
+      memorySource,
+      memoryReadMs,
+      memoryWrite,
+      ...plan.counts,
+      textChars: summary.textChars,
+      stopReason: summary.stopReason,
+      usage: summary.usage,
+      streamError,
+    }
+    req.log[outcome === 'error' ? 'error' : 'info']({ event: 'custom_llm.turn', ...turn }, 'custom_llm.turn')
+    // The same numbers on the session row, where they outlast Fly's log. Not awaited: the reply has already ended.
+    deps.records?.log(claims.sessionId, {
+      phase: 'custom_llm.turn',
+      outcome: outcome === 'completed' ? 'success' : outcome === 'error' ? 'failed' : 'skipped',
+      detail: turn,
+      correlationId: requestId,
+      parentCorrelationId: claims.sessionId,
+    })
     return reply
   })
 }

@@ -32,6 +32,11 @@ import { createKeepWarm, keepWarmIntervalMs } from './customLlm/keepWarm.js'
 import { sessionSecretUsable } from './customLlm/sessionToken.js'
 import { pipelineIsAgents, registerVoiceAgentTokenRoute } from './voiceAgentToken.js'
 import { supabaseOwnershipReads } from './voiceAgentTokenDeps.js'
+import { fetchConversation, supabaseAgentSessionStore } from './agentSessions/store.js'
+import { createSessionRecorder } from './agentSessions/sessionLog.js'
+import { createSessionFinalizer } from './agentSessions/finalize.js'
+import { registerVoiceSessionEndRoute } from './agentSessions/endRoute.js'
+import { createSessionEndSweep } from './agentSessions/endSweep.js'
 
 const PORT = Number(process.env.PORT ?? 3000)
 
@@ -410,6 +415,8 @@ const customLlmEnv = () => ({
   promptCache: process.env.CUSTOM_LLM_PROMPT_CACHE,
 })
 const voicePrompts = loadVoicePrompts()
+// An Agents call's records on its voice_sessions row (migration 047).
+const agentSessions = supabaseAgentSessionStore(admin)
 registerCustomLlmRoute(app, {
   getEnv: customLlmEnv,
   prompts: voicePrompts,
@@ -436,6 +443,14 @@ registerCustomLlmRoute(app, {
     async () => void (await admin.from(WORKING_MEMORY_TABLE).select('session_id').limit(1)),
     keepWarmIntervalMs(process.env.CUSTOM_LLM_KEEP_WARM_MS),
   ),
+  // Each turn's timings and errors go into the session's processing_log, and
+  // the conversation id onto the row when the mint did not name one.
+  records: createSessionRecorder({
+    appendLog: agentSessions.appendLog,
+    bindConversation: agentSessions.bindConversation,
+    log: app.log,
+    machine: process.env.FLY_MACHINE_ID,
+  }),
 })
 
 // What the app asks on Speak: which voice pipeline to run, with the
@@ -452,6 +467,7 @@ registerVoiceAgentTokenRoute(app, {
   verifyUserToken,
   getEnv: voiceAgentEnv,
   ...supabaseOwnershipReads(admin),
+  stampSession: agentSessions.stampSession,
 })
 app.log.info(
   {
@@ -535,5 +551,42 @@ if (summaryPrompt && depositGenerator && depositsOn()) {
     })
     .catch((err: unknown) => app.log.error({ err, event: 'deposits.prompt_check_failed' }, 'deposits: prompt check failed'))
 }
+
+// Ending an Agents session: the transcript ElevenLabs recorded becomes
+// voice_utterances, the row gets ended_at and end_reason, and deposits get
+// the head start the app's session-end fire gives them (the deposits sweep
+// above is still the path that has to work). The client asks for it at
+// hang-up; the sweep ends the sessions whose client never did. Neither is
+// behind a switch of its own: they act only on rows the token route labelled
+// 'agents', which it does only while VOICE_PIPELINE and CUSTOM_LLM_ENABLED
+// say so, and a call that was started has to be closed even if the switch
+// has been turned off since.
+const UTTERANCE_EMBED_TIMEOUT_MS = 15_000
+const sessionFinalizer = createSessionFinalizer({
+  ...agentSessions,
+  fetchConversation: (conversationId) => fetchConversation(conversationId, process.env.ELEVENLABS_API_KEY),
+  getAgentId: () => process.env.ELEVENLABS_AGENT_ID,
+  embed: (text) => embedQueryText(text, AbortSignal.timeout(UTTERANCE_EMBED_TIMEOUT_MS)),
+  fireDeposits: (sessionId) => {
+    if (!depositGenerator || !depositsOn()) return
+    depositGenerator.run(sessionId, 'session_end').catch((err: unknown) => {
+      app.log.error(
+        { event: 'deposits.unhandled', sessionId, error: err instanceof Error ? err.message : String(err) },
+        'deposits generation threw',
+      )
+    })
+  },
+  log: app.log,
+})
+registerVoiceSessionEndRoute(app, {
+  verifyUserToken,
+  getSession: agentSessions.getSession,
+  finalize: sessionFinalizer.run,
+})
+createSessionEndSweep({
+  listOpenSessions: agentSessions.listOpenSessions,
+  finalize: sessionFinalizer.run,
+  log: app.log,
+}).start()
 
 await app.listen({ host: '0.0.0.0', port: PORT })
