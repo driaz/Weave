@@ -75,6 +75,12 @@ export interface VoiceAgentTokenDeps {
   getSession: (id: string) => Promise<{ userId: string; anchorEdgeId: string | null; endedAt: string | null } | null>
   getBoard: (id: string) => Promise<{ userId: string } | null>
   getEdge: (id: string) => Promise<{ userId: string; boardId: string } | null>
+  /**
+   * Label the session row as an Agents one and record the conversation the
+   * mint named (null on a signed URL, which names none: the endpoint takes it
+   * from the call's first request). Throws when the row could not be written.
+   */
+  stampSession?: (sessionId: string, conversationId: string | null) => Promise<void>
   fetchImpl?: typeof fetch
   timeoutMs?: number
   /** Test seam; defaults to Date.now. */
@@ -89,7 +95,8 @@ type Body = { voice_session_id?: unknown; board_id?: unknown; anchor_edge_id?: u
  * 200 `{ pipeline: 'app', reason }` or `{ pipeline: 'agents', connection,
  * conversation_token | signed_url, conversation_id, session_token,
  * session_expires_at }`. A session, board or edge that is missing or someone
- * else's is one 404.
+ * else's is one 404. Answering "agents" also marks the session row:
+ * `pipeline = 'agents'` and the conversation id (migration 047).
  */
 export function registerVoiceAgentTokenRoute(app: FastifyInstance, deps: VoiceAgentTokenDeps): void {
   app.post<{ Body: Body }>('/api/voice-agent-token', async (req, reply) => {
@@ -138,6 +145,17 @@ export function registerVoiceAgentTokenRoute(app: FastifyInstance, deps: VoiceAg
       const credential = await mintAgentCredential(apiKey, agentId, deps.fetchImpl, deps.timeoutMs)
       const durationMs = Date.now() - startedAt
       if (!credential.ok) return useApp('mint_failed', credential.detail)
+
+      // The label goes on before the credential goes out: an Agents call must
+      // never run on a row that does not say so. A row that cannot be labelled
+      // (047 not applied, the session ended meanwhile) stays on the app's pipeline.
+      if (deps.stampSession) {
+        try {
+          await deps.stampSession(sessionId, credential.connection === 'webrtc' ? credential.conversationId : null)
+        } catch (err) {
+          return useApp('stamp_failed', err instanceof Error ? err.message : String(err))
+        }
+      }
 
       const expiresAt = Math.floor((deps.now ?? Date.now)() / 1000) + SESSION_TOKEN_TTL_SECONDS
       const sessionToken = signSessionToken({ sessionId, userId, boardId, edgeId, expiresAt }, sessionSecret)
