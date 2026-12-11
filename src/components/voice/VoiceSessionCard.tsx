@@ -5,16 +5,7 @@ import {
   voiceUserClickedStop,
 } from '../../services/voice/voiceSessionManager'
 import type { VoiceSessionStatus } from '../../services/voice/voiceSessionStore'
-
-const STATE_LABEL: Record<VoiceSessionStatus, string> = {
-  idle: '',
-  initializing: 'Setting up…',
-  listening: 'Your turn',
-  user_speaking: 'Listening…',
-  processing_user_turn: 'Thinking…',
-  assistant_speaking: 'Claude is speaking…',
-  error: '',
-}
+import { voiceStateLabel } from './voiceStateLabel'
 
 const ACCENT = 'var(--w-standard-accent)'
 const ACCENT_HEX = '#c9942f'
@@ -186,9 +177,7 @@ export function VoiceSessionCard() {
   const isError = state.status === 'error'
   const recoverable = state.error?.recoverable ?? false
   const hybrid = resolveHybridAction(state.status, recoverable)
-  const stateLabel = isError
-    ? state.error?.message ?? 'Voice session error'
-    : STATE_LABEL[state.status]
+  const stateLabel = voiceStateLabel(state)
 
   const onHybridClick = () => {
     if (hybrid.kind === 'stop') voiceUserClickedStop()
