@@ -186,7 +186,7 @@ export function createSessionFinalizer(deps: FinalizeDeps): SessionFinalizer {
         conversationStatus: conversation.status ?? null,
         conversationError: conversation.metadata?.error ?? null,
         callDurationSecs: conversation.metadata?.call_duration_secs ?? null,
-        utterances: { written, alreadyPresent: existing, ...transcript.counts },
+        utterances: { written, alreadyPresent: existing, ...transcript.counts, interruptedIndexes: transcript.interruptedIndexes },
       }),
     )
     await deps.appendLog(sessionId, entries, ENDED_PHASE)

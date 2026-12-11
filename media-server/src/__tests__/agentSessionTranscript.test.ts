@@ -117,13 +117,14 @@ describe('utterancesFromTranscript', () => {
       [1, 'user', 'Yeah, it is fascinating.'],
       [2, 'assistant', 'What makes it striking is the timing.'],
       [3, 'user', 'To unpack that last line.'],
-      [4, 'user', 'It is the worst denominator though.'],
-      [5, 'assistant', 'The research backs your instinct.'],
+      [4, 'assistant', 'Japan made regular employees nearly impossible...'],
+      [5, 'user', 'It is the worst denominator though.'],
+      [6, 'assistant', 'The research backs your instinct.'],
     ])
     for (const row of read?.rows ?? []) {
       expect(row).toMatchObject({ session_id: SESSION.id, user_id: SESSION.userId, embedding: null })
     }
-    expect(read?.counts).toEqual({ user: 3, assistant: 3, sentinelStripped: 1, interruptedSkipped: 1, emptySkipped: 0 })
+    expect(read?.counts).toEqual({ user: 3, assistant: 4, sentinelStripped: 1, interrupted: 1, emptySkipped: 0 })
   })
 
   it('strips the opening "Begin." without giving it an index, as the app does', () => {
@@ -142,23 +143,36 @@ describe('utterancesFromTranscript', () => {
     expect(near?.rows.map((r) => r.text)).toEqual(['begin', 'Begin.'])
   })
 
-  it('leaves out an assistant turn the user interrupted, as the app does', () => {
+  it('records an assistant turn the user interrupted with the part that was spoken, and says which row it is', () => {
     const read = utterancesFromTranscript(conversation(), SESSION)
-    expect(read?.rows.some((r) => r.text.startsWith('Japan made'))).toBe(false)
-    expect(read?.counts.interruptedSkipped).toBe(1)
-    // An interrupted flag on a user turn means nothing: the user is never left out.
+    const cut = read?.rows.find((r) => r.text.startsWith('Japan made'))
+    // What was heard, not the whole reply the model wrote.
+    expect(cut).toMatchObject({ utterance_index: 4, speaker: 'assistant', text: 'Japan made regular employees nearly impossible...' })
+    expect(read?.rows.some((r) => r.text.includes('and then some more'))).toBe(false)
+    expect(read?.counts.interrupted).toBe(1)
+    expect(read?.interruptedIndexes).toEqual([4])
+    // So the user's turns on either side of it are no longer back to back.
+    expect(read?.rows.map((r) => r.speaker).join(' ')).not.toContain('user user')
+    // Nothing of an interrupted reply was spoken: no row, and no index for it.
+    const silent = utterancesFromTranscript(conversation({ transcript: [turn('user', 5, 'Go on'), turn('agent', 7, '', { interrupted: true, original_message: 'Never heard.' }), turn('user', 9, 'Hello?')] }), SESSION)
+    expect(silent?.rows.map((r) => r.text)).toEqual(['Go on', 'Hello?'])
+    expect(silent?.interruptedIndexes).toEqual([])
+    expect(silent?.counts).toMatchObject({ interrupted: 0, emptySkipped: 1 })
+    // An interrupted flag on a user turn means nothing.
     const user = utterancesFromTranscript(conversation({ transcript: [turn('user', 5, 'Hold on', { interrupted: true })] }), SESSION)
     expect(user?.rows).toHaveLength(1)
+    expect(user?.interruptedIndexes).toEqual([])
   })
 
   it('dates each turn from the call start, ending where the next entry begins', () => {
     const rows = utterancesFromTranscript(conversation(), SESSION)?.rows ?? []
     expect([rows[0]?.started_at, rows[0]?.ended_at]).toEqual([iso(4), iso(84)])
     expect([rows[1]?.started_at, rows[1]?.ended_at]).toEqual([iso(84), iso(91)])
-    // The entry after this one was interrupted and is not written; it still marks where this one ended.
     expect([rows[3]?.started_at, rows[3]?.ended_at]).toEqual([iso(139), iso(159)])
+    // An interrupted reply ends where the user's next turn begins.
+    expect([rows[4]?.started_at, rows[4]?.ended_at]).toEqual([iso(159), iso(282)])
     // The last turn ends when the call does.
-    expect([rows[5]?.started_at, rows[5]?.ended_at]).toEqual([iso(325), iso(396)])
+    expect([rows[6]?.started_at, rows[6]?.ended_at]).toEqual([iso(325), iso(396)])
   })
 
   it('gives every row a start and an end, never out of order, whatever the record holds', () => {
