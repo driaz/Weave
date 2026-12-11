@@ -102,6 +102,13 @@ export interface VoiceSessionController {
   recordUtterance(input: RecordUtteranceInput): Promise<RecordUtteranceResult>
   logEvent(event: ProcessingLogEvent): void
   endSession(input: EndSessionInput): Promise<void>
+  /**
+   * Let go of the session without ending it: no end_voice_session, no log
+   * flush, no deposits fire. For a row the media server has labelled as an
+   * ElevenLabs Agents session, which the server ends from ElevenLabs' record.
+   * The app's own pipeline never calls this. Returns the id it let go of.
+   */
+  releaseSession(): string | null
 }
 
 /**
@@ -364,6 +371,12 @@ export function createVoiceSessionController(
           console.warn('[VoiceSessionController] deposits fire failed:', err)
         }
       }
+    },
+
+    releaseSession() {
+      const sessionId = session?.sessionId ?? null
+      session = null
+      return sessionId
     },
   }
 }
