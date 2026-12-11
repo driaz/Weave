@@ -382,9 +382,11 @@ export type Database = {
         Row: {
           anchor_edge_id: string | null
           board_snapshot: NonNullable<Json>
+          elevenlabs_conversation_id: string | null
           end_reason: string | null
           ended_at: string | null
           id: string
+          pipeline: string | null
           processing_log: NonNullable<Json>
           session_kind: string
           started_at: string
@@ -395,9 +397,11 @@ export type Database = {
         Insert: {
           anchor_edge_id?: string | null
           board_snapshot?: NonNullable<Json>
+          elevenlabs_conversation_id?: string | null
           end_reason?: string | null
           ended_at?: string | null
           id?: string
+          pipeline?: string | null
           processing_log?: NonNullable<Json>
           session_kind?: string
           started_at?: string
@@ -407,9 +411,11 @@ export type Database = {
         Update: {
           anchor_edge_id?: string | null
           board_snapshot?: NonNullable<Json>
+          elevenlabs_conversation_id?: string | null
           end_reason?: string | null
           ended_at?: string | null
           id?: string
+          pipeline?: string | null
           processing_log?: NonNullable<Json>
           session_kind?: string
           started_at?: string
@@ -464,6 +470,39 @@ export type Database = {
         Relationships: [
           {
             foreignKeyName: "voice_utterances_session_id_fkey"
+            columns: ["session_id"]
+            isOneToOne: false
+            referencedRelation: "voice_sessions"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      voice_working_memory: {
+        Row: {
+          memory: NonNullable<Json>
+          memory_key: string
+          session_id: string
+          updated_at: string
+          user_turn: number
+        }
+        ComputedFields: never
+        Insert: {
+          memory: NonNullable<Json>
+          memory_key: string
+          session_id: string
+          updated_at?: string
+          user_turn: number
+        }
+        Update: {
+          memory?: NonNullable<Json>
+          memory_key?: string
+          session_id?: string
+          updated_at?: string
+          user_turn?: number
+        }
+        Relationships: [
+          {
+            foreignKeyName: "voice_working_memory_session_id_fkey"
             columns: ["session_id"]
             isOneToOne: false
             referencedRelation: "voice_sessions"
@@ -780,6 +819,10 @@ export type Database = {
         }
         Returns: undefined
       }
+      append_voice_session_processing_log: {
+        Args: { p_entries: Json; p_session_id: string; p_unless_phase?: string }
+        Returns: number
+      }
       create_voice_session: {
         Args: {
           p_anchor_edge_id: string
@@ -794,9 +837,11 @@ export type Database = {
         Returns: {
           anchor_edge_id: string | null
           board_snapshot: NonNullable<Json>
+          elevenlabs_conversation_id: string | null
           end_reason: string | null
           ended_at: string | null
           id: string
+          pipeline: string | null
           processing_log: NonNullable<Json>
           session_kind: string
           started_at: string
@@ -820,9 +865,11 @@ export type Database = {
         Returns: {
           anchor_edge_id: string | null
           board_snapshot: NonNullable<Json>
+          elevenlabs_conversation_id: string | null
           end_reason: string | null
           ended_at: string | null
           id: string
+          pipeline: string | null
           processing_log: NonNullable<Json>
           session_kind: string
           started_at: string
