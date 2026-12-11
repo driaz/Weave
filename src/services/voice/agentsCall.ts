@@ -1,0 +1,236 @@
+/**
+ * One voice call on ElevenLabs Agents (step 5 of the Agents plan).
+ *
+ * The session row already exists and the media server has labelled it as an
+ * Agents one. This starts the call with the ElevenLabs SDK and drives the
+ * same voice card as the app's pipeline, through the store's own transitions.
+ *
+ * What it does NOT do, because the server does it from ElevenLabs' record:
+ * write utterances, call end_voice_session, fire deposits. Its only writes
+ * are the two session events in weave_events. It tells the server the call is
+ * over (/api/voice-session-end) at hang-up and when the call fails to start;
+ * a closed tab is the server sweep's job.
+ *
+ * The SDK is loaded with a dynamic import, so it is not in the main bundle.
+ */
+import { createNodeLogger } from '../../utils/logger'
+import { trackEvent } from '../eventTracker'
+import { requestVoiceSessionEnd, type AgentConnection, type AgentCredential } from './voicePipelineSwitch'
+import { voiceSessionStore, type VoiceSessionError, type VoiceSessionStore } from './voiceSessionStore'
+
+/** The agent has no first message; this user message makes it open, as on the app's pipeline. */
+export const AGENTS_OPENING_MESSAGE = 'Begin.'
+/** The agent's prompt still holds {{weave_probe}} with no default, so a call without it fails to start. */
+export const WEAVE_PROBE_VALUE = 'weave-probe-ok'
+
+/** The part of @elevenlabs/client this uses. */
+export interface AgentsSdkConversation {
+  endSession(): Promise<void>
+  sendUserMessage(text: string): void
+}
+
+export type AgentsSdkStartOptions = AgentCredential & {
+  dynamicVariables: Record<string, string>
+  onConnect: (props: { conversationId: string }) => void
+  onModeChange: (props: { mode: 'speaking' | 'listening' }) => void
+  onMessage: (props: { role: 'user' | 'agent' }) => void
+  onDisconnect: (details: { reason: 'user' | 'agent' | 'error'; message?: string }) => void
+  onError: (message: string) => void
+}
+
+export interface AgentsSdk {
+  Conversation: { startSession(options: AgentsSdkStartOptions): Promise<AgentsSdkConversation> }
+}
+
+export interface AgentsCallOptions {
+  /** voice_sessions.id of the row the server labelled. */
+  sessionId: string
+  boardId: string
+  /** Null when the server answered "agents" without a usable credential: the call fails to start. */
+  connection: AgentConnection | null
+  /** Why `connection` is null. */
+  connectionError?: string
+  store?: VoiceSessionStore
+  loadSdk?: () => Promise<AgentsSdk>
+  requestEnd?: (sessionId: string) => Promise<void> | void
+  track?: typeof trackEvent
+}
+
+export interface AgentsCall {
+  /** Resolves when the call is live, has failed to start, or was cancelled. Never rejects. */
+  start(): Promise<void>
+  /** Stop and Close: end the call (or dismiss its error) and take the card away. */
+  hangUp(): void
+}
+
+type EndReason = 'user_closed' | 'agent_ended' | 'error'
+
+function toStartError(err: unknown): VoiceSessionError {
+  const message = err instanceof Error ? err.message : String(err)
+  const micDenied = err instanceof Error && (err.name === 'NotAllowedError' || err.name === 'NotFoundError')
+  return {
+    kind: micDenied ? 'mic_denied' : 'unknown',
+    message: micDenied ? `Microphone unavailable: ${message}` : `Could not start the voice call: ${message}`,
+    // Retry starts a fresh session; this one is over.
+    recoverable: true,
+    originalError: err,
+  }
+}
+
+export function createAgentsCall(opts: AgentsCallOptions): AgentsCall {
+  const store = opts.store ?? voiceSessionStore
+  const requestEnd = opts.requestEnd ?? requestVoiceSessionEnd
+  const track = opts.track ?? trackEvent
+  const loadSdk = opts.loadSdk ?? ((): Promise<AgentsSdk> => import('@elevenlabs/client'))
+  const log = createNodeLogger('voice-agents', opts.boardId)
+
+  let conversation: AgentsSdkConversation | null = null
+  let correlationId: string | undefined
+  /** The user ended it; SDK events after this are ignored. */
+  let hungUp = false
+  /** The end route has been called and the ended event written. Once per call. */
+  let finished = false
+
+  function emit(phase: string, outcome: 'success' | 'failed', detail: Record<string, unknown> = {}): void {
+    const full = { pipeline: 'agents', ...detail }
+    log.info(phase, outcome, full, undefined, { correlationId })
+    if (phase === 'voice.session.started' || phase === 'voice.session.ended') {
+      track(phase, {
+        boardId: opts.boardId,
+        voiceSessionId: opts.sessionId,
+        metadata: { ...full, correlationId, outcome },
+      })
+    }
+  }
+
+  function finish(endReason: EndReason, detail: Record<string, unknown> = {}): void {
+    if (finished) return
+    finished = true
+    void Promise.resolve()
+      .then(() => requestEnd(opts.sessionId))
+      .catch((err: unknown) => console.warn('[agentsCall] end request failed:', err))
+    emit('voice.session.ended', endReason === 'error' ? 'failed' : 'success', { endReason, ...detail })
+  }
+
+  /** Show an error on the card from whatever state the call is in, and end the session. */
+  function fail(error: VoiceSessionError): void {
+    const status = store.getState().status
+    if (status === 'initializing') store.initFailed(error)
+    else if (status === 'processing_user_turn') store.claudeFailed(error)
+    else if (status === 'listening' || status === 'user_speaking' || status === 'assistant_speaking') {
+      store.fatalError(error)
+    }
+    finish('error', { kind: error.kind, message: error.message })
+  }
+
+  function onModeChange(mode: 'speaking' | 'listening'): void {
+    if (hungUp || finished) return
+    const status = store.getState().status
+    if (mode === 'listening') {
+      if (status === 'assistant_speaking') store.playbackEndedNaturally()
+      return
+    }
+    // The agent started speaking. The store only reaches assistant_speaking
+    // through a user turn, so walk it there.
+    if (status === 'listening') {
+      store.vadSpeechStarted()
+      store.vadSpeechEnded()
+    }
+    if (store.getState().status === 'processing_user_turn') store.firstAudioChunkArrived()
+  }
+
+  /** ElevenLabs sent the user's finished transcript: the reply is being worked on. */
+  function onUserTurn(): void {
+    if (hungUp || finished) return
+    if (store.getState().status !== 'listening') return
+    store.vadSpeechStarted()
+    store.vadSpeechEnded()
+  }
+
+  function onDisconnect(details: { reason: 'user' | 'agent' | 'error'; message?: string }): void {
+    if (hungUp || finished) return
+    conversation = null
+    if (details.reason === 'error') {
+      fail({
+        kind: 'unknown',
+        message: `The voice call dropped: ${details.message ?? 'connection lost'}`,
+        recoverable: true,
+      })
+      return
+    }
+    // The agent or ElevenLabs ended the call (its 30-minute cap, for one).
+    const status = store.getState().status
+    if (status === 'initializing') store.userClickedCancel()
+    else if (status !== 'idle' && status !== 'error') store.userClickedClose()
+    finish('agent_ended', { disconnectReason: details.reason })
+  }
+
+  return {
+    async start() {
+      store.userClickedSpeak()
+      correlationId = store.getState().sessionId ?? undefined
+      emit('voice.session.started', 'success', {
+        boardId: opts.boardId,
+        connection: opts.connection?.credential.connectionType ?? null,
+      })
+
+      let started: AgentsSdkConversation
+      try {
+        if (!opts.connection) throw new Error(opts.connectionError ?? 'no credential')
+        const sdk = await loadSdk()
+        started = await sdk.Conversation.startSession({
+          ...opts.connection.credential,
+          dynamicVariables: {
+            secret__weave_session: opts.connection.sessionToken,
+            weave_probe: WEAVE_PROBE_VALUE,
+          },
+          onConnect: ({ conversationId }) => emit('voice.agents.connected', 'success', { conversationId }),
+          onModeChange: ({ mode }) => onModeChange(mode),
+          onMessage: ({ role }) => {
+            if (role === 'user') onUserTurn()
+          },
+          onDisconnect,
+          onError: (message) => log.warn('voice.agents.sdk_error', 'failed', { message }, undefined, { correlationId }),
+        })
+      } catch (err) {
+        if (hungUp) return finish('user_closed', { beforeConnect: true })
+        // The row says agents, so there is no falling back to the app's pipeline here.
+        if (!finished) fail(toStartError(err))
+        return
+      }
+
+      if (hungUp || finished) {
+        // Closed, or dropped, while it was still connecting.
+        await started.endSession().catch(() => {})
+        finish('user_closed', { beforeConnect: true })
+        return
+      }
+      conversation = started
+      started.sendUserMessage(AGENTS_OPENING_MESSAGE)
+      // Claude opens the conversation, as on the app's pipeline.
+      store.initComplete()
+    },
+
+    hangUp() {
+      const status = store.getState().status
+      if (status === 'idle') return
+      if (status === 'error') {
+        // The session was ended when the error was shown.
+        store.userClickedDismiss()
+        return
+      }
+      hungUp = true
+      if (status === 'initializing') store.userClickedCancel()
+      else store.userClickedClose()
+
+      const live = conversation
+      conversation = null
+      // Still connecting: start() ends the SDK session once it settles.
+      if (!live) return
+      void live
+        .endSession()
+        .catch((err: unknown) => console.warn('[agentsCall] endSession failed:', err))
+        .finally(() => finish('user_closed'))
+    },
+  }
+}
