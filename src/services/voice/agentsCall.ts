@@ -12,9 +12,16 @@
  * a closed tab is the server sweep's job.
  *
  * The SDK is loaded with a dynamic import, so it is not in the main bundle.
+ *
+ * The card's timing. The SDK reports "listening" whenever the agent's audio
+ * goes quiet, which happens between sentences, and it has no signal for "the
+ * reply is over". So "Claude is speaking" is held through a short pause; only
+ * a longer silence, or an interruption, ends the reply on the card. The card
+ * is then quiet, and "Your turn" is a reminder that comes later (turnNudge).
  */
 import { createNodeLogger } from '../../utils/logger'
 import { trackEvent } from '../eventTracker'
+import { createTurnNudge, TURN_NUDGE_MS, type TurnNudge } from './turnNudge'
 import { requestVoiceSessionEnd, type AgentConnection, type AgentCredential } from './voicePipelineSwitch'
 import { voiceSessionStore, type VoiceSessionError, type VoiceSessionStore } from './voiceSessionStore'
 
@@ -22,11 +29,15 @@ import { voiceSessionStore, type VoiceSessionError, type VoiceSessionStore } fro
 export const AGENTS_OPENING_MESSAGE = 'Begin.'
 /** The agent's prompt still holds {{weave_probe}} with no default, so a call without it fails to start. */
 export const WEAVE_PROBE_VALUE = 'weave-probe-ok'
+/** A pause in Claude's speech shorter than this does not change the card. */
+export const SPEECH_PAUSE_HOLD_MS = 1200
 
 /** The part of @elevenlabs/client this uses. */
 export interface AgentsSdkConversation {
   endSession(): Promise<void>
   sendUserMessage(text: string): void
+  /** The microphone level, 0 to 1. */
+  getInputVolume(): number
 }
 
 export type AgentsSdkStartOptions = AgentCredential & {
@@ -34,6 +45,7 @@ export type AgentsSdkStartOptions = AgentCredential & {
   onConnect: (props: { conversationId: string }) => void
   onModeChange: (props: { mode: 'speaking' | 'listening' }) => void
   onMessage: (props: { role: 'user' | 'agent' }) => void
+  onInterruption: () => void
   onDisconnect: (details: { reason: 'user' | 'agent' | 'error'; message?: string }) => void
   onError: (message: string) => void
 }
@@ -54,6 +66,10 @@ export interface AgentsCallOptions {
   loadSdk?: () => Promise<AgentsSdk>
   requestEnd?: (sessionId: string) => Promise<void> | void
   track?: typeof trackEvent
+  /** Default SPEECH_PAUSE_HOLD_MS. 0: the card follows the SDK at once. */
+  speechPauseHoldMs?: number
+  /** Default TURN_NUDGE_MS. 0: "Your turn" shows as soon as Claude's reply is over. */
+  turnNudgeMs?: number
 }
 
 export interface AgentsCall {
@@ -83,6 +99,8 @@ export function createAgentsCall(opts: AgentsCallOptions): AgentsCall {
   const track = opts.track ?? trackEvent
   const loadSdk = opts.loadSdk ?? ((): Promise<AgentsSdk> => import('@elevenlabs/client'))
   const log = createNodeLogger('voice-agents', opts.boardId)
+  const speechPauseHoldMs = opts.speechPauseHoldMs ?? SPEECH_PAUSE_HOLD_MS
+  const turnNudgeMs = opts.turnNudgeMs ?? TURN_NUDGE_MS
 
   let conversation: AgentsSdkConversation | null = null
   let correlationId: string | undefined
@@ -90,6 +108,20 @@ export function createAgentsCall(opts: AgentsCallOptions): AgentsCall {
   let hungUp = false
   /** The end route has been called and the ended event written. Once per call. */
   let finished = false
+  /** Running while Claude's audio is quiet but the card still says it is speaking. */
+  let pauseTimer: ReturnType<typeof setTimeout> | null = null
+  let nudge: TurnNudge | null = null
+
+  function clearPause(): void {
+    if (pauseTimer !== null) clearTimeout(pauseTimer)
+    pauseTimer = null
+  }
+
+  function stopTimers(): void {
+    clearPause()
+    nudge?.stop()
+    nudge = null
+  }
 
   function emit(phase: string, outcome: 'success' | 'failed', detail: Record<string, unknown> = {}): void {
     const full = { pipeline: 'agents', ...detail }
@@ -106,6 +138,7 @@ export function createAgentsCall(opts: AgentsCallOptions): AgentsCall {
   function finish(endReason: EndReason, detail: Record<string, unknown> = {}): void {
     if (finished) return
     finished = true
+    stopTimers()
     void Promise.resolve()
       .then(() => requestEnd(opts.sessionId))
       .catch((err: unknown) => console.warn('[agentsCall] end request failed:', err))
@@ -123,26 +156,47 @@ export function createAgentsCall(opts: AgentsCallOptions): AgentsCall {
     finish('error', { kind: error.kind, message: error.message })
   }
 
+  /** Claude's reply is over on the card: quiet, with "Your turn" to come if the silence lasts. */
+  function endAssistantTurn(): void {
+    clearPause()
+    if (store.getState().status !== 'assistant_speaking') return
+    if (!nudge) return store.playbackEndedNaturally()
+    store.playbackEndedNaturally({ holdTurnPrompt: true })
+    nudge.arm()
+  }
+
   function onModeChange(mode: 'speaking' | 'listening'): void {
     if (hungUp || finished) return
-    const status = store.getState().status
     if (mode === 'listening') {
-      if (status === 'assistant_speaking') store.playbackEndedNaturally()
+      if (store.getState().status !== 'assistant_speaking' || pauseTimer !== null) return
+      if (speechPauseHoldMs <= 0) return endAssistantTurn()
+      pauseTimer = setTimeout(endAssistantTurn, speechPauseHoldMs)
       return
     }
-    // The agent started speaking. The store only reaches assistant_speaking
-    // through a user turn, so walk it there.
-    if (status === 'listening') {
+    // The agent is speaking: a pause that was being held was only a pause.
+    clearPause()
+    nudge?.disarm()
+    // The store only reaches assistant_speaking through a user turn, so walk it there.
+    if (store.getState().status === 'listening') {
       store.vadSpeechStarted()
       store.vadSpeechEnded()
     }
     if (store.getState().status === 'processing_user_turn') store.firstAudioChunkArrived()
   }
 
+  /** ElevenLabs cut Claude off because the user spoke: no pause to wait out. */
+  function onInterruption(): void {
+    if (hungUp || finished) return
+    endAssistantTurn()
+  }
+
   /** ElevenLabs sent the user's finished transcript: the reply is being worked on. */
   function onUserTurn(): void {
     if (hungUp || finished) return
+    // Inside a held pause, the user's turn means Claude's reply was over.
+    if (pauseTimer !== null) endAssistantTurn()
     if (store.getState().status !== 'listening') return
+    nudge?.disarm()
     store.vadSpeechStarted()
     store.vadSpeechEnded()
   }
@@ -189,6 +243,7 @@ export function createAgentsCall(opts: AgentsCallOptions): AgentsCall {
           onMessage: ({ role }) => {
             if (role === 'user') onUserTurn()
           },
+          onInterruption,
           onDisconnect,
           onError: (message) => log.warn('voice.agents.sdk_error', 'failed', { message }, undefined, { correlationId }),
         })
@@ -206,6 +261,15 @@ export function createAgentsCall(opts: AgentsCallOptions): AgentsCall {
         return
       }
       conversation = started
+      if (turnNudgeMs > 0) {
+        nudge = createTurnNudge({
+          readMicLevel: () => started.getInputVolume(),
+          onDue: () => {
+            if (store.getState().status === 'listening') store.showTurnPrompt()
+          },
+          nudgeMs: turnNudgeMs,
+        })
+      }
       started.sendUserMessage(AGENTS_OPENING_MESSAGE)
       // Claude opens the conversation, as on the app's pipeline.
       store.initComplete()
@@ -220,6 +284,7 @@ export function createAgentsCall(opts: AgentsCallOptions): AgentsCall {
         return
       }
       hungUp = true
+      stopTimers()
       if (status === 'initializing') store.userClickedCancel()
       else store.userClickedClose()
 

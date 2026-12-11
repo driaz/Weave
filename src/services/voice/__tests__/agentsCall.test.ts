@@ -1,14 +1,16 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../../eventTracker', () => ({ trackEvent: vi.fn() }))
 vi.mock('../../supabaseClient', () => ({ supabase: null }))
 
 import {
   AGENTS_OPENING_MESSAGE,
+  SPEECH_PAUSE_HOLD_MS,
   WEAVE_PROBE_VALUE,
   createAgentsCall,
   type AgentsSdkStartOptions,
 } from '../agentsCall'
+import { TURN_NUDGE_MS } from '../turnNudge'
 import type { AgentConnection } from '../voicePipelineSwitch'
 import { createVoiceSessionStore, type VoiceSessionStatus } from '../voiceSessionStore'
 
@@ -37,7 +39,15 @@ function deferred<T>() {
 /** Lets promise chains (endSession().finally(...), the end request) settle. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 
-function harness(overrides: { connection?: AgentConnection | null; connectionError?: string } = {}) {
+function harness(
+  overrides: {
+    connection?: AgentConnection | null
+    connectionError?: string
+    /** 0 unless a test is about the card's timing: the card then follows the SDK at once. */
+    speechPauseHoldMs?: number
+    turnNudgeMs?: number
+  } = {},
+) {
   const store = createVoiceSessionStore()
   const statuses: VoiceSessionStatus[] = []
   store.subscribe((state) => statuses.push(state.status))
@@ -50,6 +60,7 @@ function harness(overrides: { connection?: AgentConnection | null; connectionErr
     sendUserMessage: vi.fn((text: string) => {
       order.push(`sdk.sendUserMessage:${text}`)
     }),
+    getInputVolume: vi.fn(() => 0),
   }
   const session = deferred<typeof conversation>()
   let options: AgentsSdkStartOptions | null = null
@@ -72,6 +83,9 @@ function harness(overrides: { connection?: AgentConnection | null; connectionErr
     loadSdk,
     requestEnd,
     track,
+    // Passing undefined asks for the production default.
+    speechPauseHoldMs: 'speechPauseHoldMs' in overrides ? overrides.speechPauseHoldMs : 0,
+    turnNudgeMs: 'turnNudgeMs' in overrides ? overrides.turnNudgeMs : 0,
   })
 
   return {
@@ -430,5 +444,215 @@ describe('a call that ends by itself', () => {
     expect(h.store.getState().status).toBe('error')
     expect(h.requestEnd).toHaveBeenCalledOnce()
     expect(h.events('voice.session.ended')).toHaveLength(1)
+  })
+})
+
+describe("the card's timing on an Agents call", () => {
+  /** The production timing: a 1.2 s hold on pauses, "Your turn" after 4 s of silence. */
+  const timed = () => harness({ speechPauseHoldMs: undefined, turnNudgeMs: undefined })
+  const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms)
+  /** Claude's audio goes quiet and stays quiet past the hold. */
+  async function replyEnds(h: ReturnType<typeof harness>) {
+    h.sdk().onModeChange({ mode: 'listening' })
+    await pass(SPEECH_PAUSE_HOLD_MS)
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('holds for 1.2 s and reminds after 4 s by default', () => {
+    expect(SPEECH_PAUSE_HOLD_MS).toBe(1200)
+    expect(TURN_NUDGE_MS).toBe(4000)
+  })
+
+  it('a pause between sentences does not change the card', async () => {
+    const h = timed()
+    await h.connect()
+    h.statuses.length = 0
+
+    h.sdk().onModeChange({ mode: 'listening' })
+    await pass(SPEECH_PAUSE_HOLD_MS - 1)
+    h.sdk().onModeChange({ mode: 'speaking' })
+    await pass(10_000)
+
+    expect(h.statuses).toEqual([])
+    expect(h.store.getState().status).toBe('assistant_speaking')
+  })
+
+  it('gives every pause its own full hold', async () => {
+    const h = timed()
+    await h.connect()
+    h.sdk().onModeChange({ mode: 'listening' })
+    await pass(800)
+    h.sdk().onModeChange({ mode: 'speaking' })
+    h.sdk().onModeChange({ mode: 'listening' })
+    await pass(800)
+    expect(h.store.getState().status).toBe('assistant_speaking')
+    await pass(400)
+    expect(h.store.getState().status).toBe('listening')
+  })
+
+  it('a silence longer than the hold ends the reply: the card goes quiet, without "Your turn"', async () => {
+    const h = timed()
+    await h.connect()
+    h.statuses.length = 0
+    await replyEnds(h)
+    expect(h.statuses).toEqual(['listening'])
+    expect(h.store.getState()).toMatchObject({ status: 'listening', turnPromptHeld: true })
+  })
+
+  it('shows "Your turn" once the silence has lasted about 4 s, and not before', async () => {
+    const h = timed()
+    await h.connect()
+    await replyEnds(h)
+    await pass(3500)
+    expect(h.store.getState().turnPromptHeld).toBe(true)
+    await pass(500)
+    expect(h.store.getState()).toMatchObject({ status: 'listening' })
+    expect(h.store.getState().turnPromptHeld).toBeUndefined()
+  })
+
+  it('does not show "Your turn" while the user is speaking', async () => {
+    const h = timed()
+    h.conversation.getInputVolume.mockReturnValue(0.02) // the room, during Claude's opener
+    await h.connect()
+    await pass(2000)
+    await replyEnds(h)
+
+    h.conversation.getInputVolume.mockReturnValue(0.4) // the user answers, at length
+    await pass(8000)
+    expect(h.store.getState().turnPromptHeld).toBe(true)
+
+    h.conversation.getInputVolume.mockReturnValue(0.02) // and trails off without a transcript
+    await pass(3500)
+    expect(h.store.getState().turnPromptHeld).toBe(true)
+    await pass(500)
+    expect(h.store.getState().turnPromptHeld).toBeUndefined()
+  })
+
+  it('treats steady room noise as silence', async () => {
+    const h = timed()
+    h.conversation.getInputVolume.mockReturnValue(0.3)
+    await h.connect()
+    await replyEnds(h)
+    await pass(TURN_NUDGE_MS)
+    expect(h.store.getState().turnPromptHeld).toBeUndefined()
+  })
+
+  it('still reminds when the microphone meter throws', async () => {
+    const h = timed()
+    h.conversation.getInputVolume.mockImplementation(() => {
+      throw new Error('no analyser')
+    })
+    await h.connect()
+    await replyEnds(h)
+    await pass(TURN_NUDGE_MS)
+    expect(h.store.getState()).toMatchObject({ status: 'listening' })
+    expect(h.store.getState().turnPromptHeld).toBeUndefined()
+  })
+
+  it('Claude speaking again cancels the reminder, and the next silence starts a new count', async () => {
+    const h = timed()
+    await h.connect()
+    await replyEnds(h)
+    await pass(3000)
+    h.sdk().onModeChange({ mode: 'speaking' })
+    expect(h.store.getState().status).toBe('assistant_speaking')
+    await pass(10_000)
+    expect(h.store.getState().status).toBe('assistant_speaking')
+
+    await replyEnds(h)
+    await pass(3500)
+    expect(h.store.getState().turnPromptHeld).toBe(true)
+    await pass(500)
+    expect(h.store.getState().turnPromptHeld).toBeUndefined()
+  })
+
+  it('an interruption ends the reply at once, with no hold', async () => {
+    const h = timed()
+    await h.connect()
+    h.sdk().onInterruption()
+    expect(h.store.getState()).toMatchObject({ status: 'listening', turnPromptHeld: true })
+    // The SDK reports listening for the same interruption; nothing more happens.
+    h.sdk().onModeChange({ mode: 'listening' })
+    await pass(SPEECH_PAUSE_HOLD_MS)
+    expect(h.store.getState()).toMatchObject({ status: 'listening', turnPromptHeld: true })
+    // An interruption when Claude is not speaking changes nothing.
+    h.sdk().onInterruption()
+    expect(h.store.getState().status).toBe('listening')
+  })
+
+  it('a user turn inside the hold shows "Thinking" straight away', async () => {
+    const h = timed()
+    await h.connect()
+    h.sdk().onModeChange({ mode: 'listening' })
+    await pass(500)
+    h.sdk().onMessage({ role: 'user' })
+    expect(h.store.getState().status).toBe('processing_user_turn')
+    await pass(10_000)
+    expect(h.store.getState().status).toBe('processing_user_turn')
+    h.sdk().onModeChange({ mode: 'speaking' })
+    expect(h.store.getState().status).toBe('assistant_speaking')
+  })
+
+  it('a user turn during the quiet shows "Thinking" and cancels the reminder', async () => {
+    const h = timed()
+    await h.connect()
+    await replyEnds(h)
+    h.sdk().onMessage({ role: 'user' })
+    expect(h.store.getState().status).toBe('processing_user_turn')
+    await pass(10_000)
+    expect(h.store.getState().status).toBe('processing_user_turn')
+  })
+
+  it.each<[string, (h: ReturnType<typeof harness>) => Promise<void> | void]>([
+    ['inside the hold', (h) => h.sdk().onModeChange({ mode: 'listening' })],
+    ['during the quiet', (h) => replyEnds(h)],
+  ])('hanging up %s leaves no timer behind', async (_name, arrange) => {
+    const h = timed()
+    await h.connect()
+    await arrange(h)
+    h.call.hangUp()
+    expect(vi.getTimerCount()).toBe(0)
+    await pass(10_000)
+    expect(h.store.getState().status).toBe('idle')
+    expect(h.requestEnd).toHaveBeenCalledExactlyOnceWith(SESSION)
+  })
+
+  it('a call that drops inside the hold shows the error and leaves no timer behind', async () => {
+    const h = timed()
+    await h.connect()
+    h.sdk().onModeChange({ mode: 'listening' })
+    h.sdk().onDisconnect({ reason: 'error', message: 'ICE failed' })
+    expect(vi.getTimerCount()).toBe(0)
+    await pass(10_000)
+    expect(h.store.getState().status).toBe('error')
+  })
+
+  it('reads the microphone only once the call is connected, and not after it ends', async () => {
+    const h = timed()
+    const started = h.call.start()
+    await pass(2000)
+    expect(h.conversation.getInputVolume).not.toHaveBeenCalled()
+    h.connectLater()
+    await started
+    await pass(1000)
+    expect(h.conversation.getInputVolume).toHaveBeenCalledTimes(4)
+    h.sdk().onDisconnect({ reason: 'agent' })
+    await pass(5000)
+    expect(h.conversation.getInputVolume).toHaveBeenCalledTimes(4)
+  })
+
+  it('with both timings at 0 the card follows the SDK at once and shows "Your turn" at once', async () => {
+    const h = harness()
+    await h.connect()
+    h.sdk().onModeChange({ mode: 'listening' })
+    expect(h.store.getState().status).toBe('listening')
+    expect(h.store.getState().turnPromptHeld).toBeUndefined()
+    expect(vi.getTimerCount()).toBe(0)
   })
 })
