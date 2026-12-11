@@ -111,13 +111,15 @@ const ended = (state: { log: SessionLogEntry[] }) => state.log.filter((e) => e.p
 describe('ending an Agents session', () => {
   it('leaves the records an app call leaves: utterances, the end, the log, no working memory, deposits started', async () => {
     const { state, deps, finalizer, lines } = world()
-    expect(await finalizer.run(SESSION, 'client')).toEqual({ outcome: 'ended', endReason: 'user_closed', utterancesWritten: 4 })
+    expect(await finalizer.run(SESSION, 'client')).toEqual({ outcome: 'ended', endReason: 'user_closed', utterancesWritten: 5 })
 
     expect(state.utterances.map((u) => [u.utterance_index, u.speaker, u.text])).toEqual([
       [0, 'assistant', 'An opener about the edge.'],
       [1, 'user', 'Tell me more.'],
-      [2, 'user', 'Wait, go back.'],
-      [3, 'assistant', 'Going back.'],
+      // Cut short by the user: recorded with the part that was spoken.
+      [2, 'assistant', 'A reply that was cut...'],
+      [3, 'user', 'Wait, go back.'],
+      [4, 'assistant', 'Going back.'],
     ])
     for (const u of state.utterances) expect(u).toMatchObject({ session_id: SESSION, user_id: USER })
     // ended_at is when the call ended, not when this ran.
@@ -126,7 +128,7 @@ describe('ending an Agents session', () => {
     expect(state.memoryRows).toBe(0)
     expect(deps.fireDeposits).toHaveBeenCalledExactlyOnceWith(SESSION)
     expect(deps.fetchConversation).toHaveBeenCalledExactlyOnceWith(CONV)
-    expect(lines).toEqual([{ event: 'voice.agents.session_end', sessionId: SESSION, endedBy: 'client', outcome: 'ended', endReason: 'user_closed', utterancesWritten: 4 }])
+    expect(lines).toEqual([{ event: 'voice.agents.session_end', sessionId: SESSION, endedBy: 'client', outcome: 'ended', endReason: 'user_closed', utterancesWritten: 5 }])
   })
 
   it('writes the utterances before ended_at, so the deposits sweep can never read half a transcript', async () => {
@@ -157,7 +159,7 @@ describe('ending an Agents session', () => {
         conversationStatus: 'done',
         conversationError: null,
         callDurationSecs: 1800,
-        utterances: { written: 4, alreadyPresent: 0, user: 2, assistant: 2, sentinelStripped: 1, interruptedSkipped: 1, emptySkipped: 0 },
+        utterances: { written: 5, alreadyPresent: 0, user: 2, assistant: 3, sentinelStripped: 1, interrupted: 1, emptySkipped: 0, interruptedIndexes: [2] },
       },
     })
   })
@@ -175,10 +177,10 @@ describe('ending an Agents session', () => {
   it('fills the embeddings afterwards, one per utterance, and says so in the log', async () => {
     const { state, deps, finalizer } = world()
     await finalizer.run(SESSION, 'client')
-    expect(deps.embed.mock.calls.map((c) => c[0])).toEqual(['An opener about the edge.', 'Tell me more.', 'Wait, go back.', 'Going back.'])
+    expect(deps.embed.mock.calls.map((c) => c[0])).toEqual(['An opener about the edge.', 'Tell me more.', 'A reply that was cut...', 'Wait, go back.', 'Going back.'])
     expect(state.utterances.every((u) => Array.isArray(u.embedding))).toBe(true)
     expect(state.utterances[1]?.embedding).toEqual(['Tell me more.'.length, 1])
-    expect(state.log.at(-1)).toMatchObject({ phase: EMBEDDED_PHASE, outcome: 'success', detail: { embedded: 4, failed: 0 } })
+    expect(state.log.at(-1)).toMatchObject({ phase: EMBEDDED_PHASE, outcome: 'success', detail: { embedded: 5, failed: 0 } })
     // The rows were inserted without one, as the app inserts them.
     expect((deps.insertUtterances.mock.calls[0]?.[0] as UtteranceRow[]).every((r) => r.embedding === null)).toBe(true)
   })
@@ -191,13 +193,13 @@ describe('ending an Agents session', () => {
     const { state, finalizer } = world({}, { embed })
     expect((await finalizer.run(SESSION, 'client')).outcome).toBe('ended')
     expect(state.session.endedAt).toBe(iso(120))
-    expect(state.utterances.map((u) => u.embedding)).toEqual([null, null, null, [1, 2]])
-    expect(state.log.at(-1)).toMatchObject({ phase: EMBEDDED_PHASE, outcome: 'degraded', detail: { embedded: 1, failed: 3, firstError: 'gemini 503' } })
-    expect(embed).toHaveBeenCalledTimes(4)
+    expect(state.utterances.map((u) => u.embedding)).toEqual([null, null, null, null, [1, 2]])
+    expect(state.log.at(-1)).toMatchObject({ phase: EMBEDDED_PHASE, outcome: 'degraded', detail: { embedded: 1, failed: 4, firstError: 'gemini 503' } })
+    expect(embed).toHaveBeenCalledTimes(5)
 
     const none = world({}, { embed: async () => Promise.reject(new Error('down')) })
     await none.finalizer.run(SESSION, 'client')
-    expect(none.state.log.at(-1)).toMatchObject({ phase: EMBEDDED_PHASE, outcome: 'failed', detail: { embedded: 0, failed: 4 } })
+    expect(none.state.log.at(-1)).toMatchObject({ phase: EMBEDDED_PHASE, outcome: 'failed', detail: { embedded: 0, failed: 5 } })
     // Even the embedding read failing leaves the session ended.
     const broken = world({}, { listUnembedded: async () => Promise.reject(new Error('read failed')) })
     expect((await broken.finalizer.run(SESSION, 'client')).outcome).toBe('ended')
@@ -206,7 +208,7 @@ describe('ending an Agents session', () => {
 
   it('ends a call where nothing was said without writing utterances or starting deposits', async () => {
     const { state, deps, finalizer } = world({}, {
-      fetchConversation: async () => ({ kind: 'ok', conversation: conversation({ transcript: [turn('user', 0, 'Begin.'), turn('agent', 3, 'Cut off...', { interrupted: true })] }) }),
+      fetchConversation: async () => ({ kind: 'ok', conversation: conversation({ transcript: [turn('user', 0, 'Begin.'), turn('agent', 3, '  ', { interrupted: true })] }) }),
     })
     expect(await finalizer.run(SESSION, 'client')).toEqual({ outcome: 'ended', endReason: 'user_closed', utterancesWritten: 0 })
     expect(deps.insertUtterances).not.toHaveBeenCalled()
@@ -239,18 +241,18 @@ describe('ending an Agents session twice', () => {
     const { state, deps, finalizer } = world()
     const results = await Promise.all([finalizer.run(SESSION, 'client'), finalizer.run(SESSION, 'sweep'), finalizer.run(SESSION, 'sweep')])
     expect(results.map((r) => r.outcome).sort()).toEqual(['already_ended', 'already_ended', 'ended'])
-    expect(state.utterances.map((u) => u.utterance_index)).toEqual([0, 1, 2, 3])
+    expect(state.utterances.map((u) => u.utterance_index)).toEqual([0, 1, 2, 3, 4])
     expect(ended(state)).toHaveLength(1)
     expect(state.log.filter((e) => e.phase === 'voice.sentinel.stripped')).toHaveLength(1)
     expect(state.log.filter((e) => e.phase === EMBEDDED_PHASE)).toHaveLength(1)
     expect(deps.fireDeposits).toHaveBeenCalledTimes(1)
-    expect(deps.embed).toHaveBeenCalledTimes(4)
+    expect(deps.embed).toHaveBeenCalledTimes(5)
   })
 
   it('picks up where a run that died after the insert left off, without inserting again', async () => {
     const first = world({}, { appendLog: async () => Promise.reject(new Error('connection reset')) })
     expect((await first.finalizer.run(SESSION, 'client')).outcome).toBe('unavailable')
-    expect(first.state.utterances).toHaveLength(4)
+    expect(first.state.utterances).toHaveLength(5)
     expect(first.state.session.endedAt).toBeNull()
 
     // The same database, a later run.
@@ -258,10 +260,10 @@ describe('ending an Agents session twice', () => {
     second.state.utterances = first.state.utterances
     expect(await second.finalizer.run(SESSION, 'sweep')).toEqual({ outcome: 'ended', endReason: 'user_closed', utterancesWritten: 0 })
     expect(second.deps.insertUtterances).not.toHaveBeenCalled()
-    expect(second.state.utterances).toHaveLength(4)
-    expect(ended(second.state)[0]?.detail.utterances).toMatchObject({ written: 0, alreadyPresent: 4 })
+    expect(second.state.utterances).toHaveLength(5)
+    expect(ended(second.state)[0]?.detail.utterances).toMatchObject({ written: 0, alreadyPresent: 5 })
     // The rows the first run left without an embedding get one, and deposits still start.
-    expect(second.deps.embed).toHaveBeenCalledTimes(4)
+    expect(second.deps.embed).toHaveBeenCalledTimes(5)
     expect(second.deps.fireDeposits).toHaveBeenCalledTimes(1)
   })
 
@@ -586,7 +588,7 @@ describe('the session-end sweep', () => {
     const s = createSessionEndSweep({ listOpenSessions: async () => [SESSION], finalize: w.finalizer.run, log: w.deps.log, now: () => NOW })
     await s.tick()
     expect(w.state.session.endedAt).toBe(iso(120))
-    expect(w.state.utterances).toHaveLength(4)
+    expect(w.state.utterances).toHaveLength(5)
     expect(ended(w.state)[0]?.detail.endedBy).toBe('sweep')
     await s.tick()
     expect(ended(w.state)).toHaveLength(1)

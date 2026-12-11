@@ -1,7 +1,8 @@
 // What ElevenLabs recorded for a call, read into Weave's shapes. Pure: no
 // I/O. The endpoint sees the text it generated, not what was heard (an
 // interrupted reply reaches it whole, and cancelled speculative requests look
-// like turns), so the record of what was spoken is ElevenLabs' transcript:
+// like turns), so the record of what was spoken is ElevenLabs' transcript,
+// where an interrupted reply's `message` is cut at the point it was stopped:
 // GET /v1/convai/conversations/{id}.
 
 export const CONVERSATIONS_URL = 'https://api.elevenlabs.io/v1/convai/conversations'
@@ -97,7 +98,9 @@ export interface TranscriptRead {
   rows: UtteranceRow[]
   /** When the call ended, ISO: the session's ended_at. */
   endedAt: string
-  counts: { user: number; assistant: number; sentinelStripped: number; interruptedSkipped: number; emptySkipped: number }
+  counts: { user: number; assistant: number; sentinelStripped: number; interrupted: number; emptySkipped: number }
+  /** utterance_index of each assistant row the user cut short. The table has no column for it. */
+  interruptedIndexes: number[]
 }
 
 /**
@@ -106,9 +109,15 @@ export interface TranscriptRead {
  *   - the opening "Begin." is not an utterance (detectSentinel in
  *     src/persistence/voiceUtterances.ts: user, first slot, exact text) and
  *     does not take an index;
- *   - an assistant turn the user interrupted is not recorded
- *     (vadController.ts, the userClickedStop branch);
  *   - utterance_index counts the rows that are kept, from 0, in order.
+ *
+ * One rule is not the app's. An assistant turn the user interrupted is
+ * recorded, with the part that was spoken: ElevenLabs cuts `message` where
+ * the reply was stopped (the whole reply is in `original_message`, which is
+ * not used). The app drops such a turn because it cannot tell how much was
+ * heard (vadController.ts, the userClickedStop branch); here that is known,
+ * and leaving it out put two user turns back to back (first prod call,
+ * 2026-12-10). Which rows were cut is returned in `interruptedIndexes`.
  *
  * ElevenLabs gives each turn the second of the call it began at and no end,
  * so a turn ends where the next entry begins and the last one at the end of
@@ -134,7 +143,8 @@ export function utterancesFromTranscript(
   const callEndMs = Math.max(at[at.length - 1] ?? startMs, duration === null ? startMs : startMs + duration * 1000)
 
   const rows: UtteranceRow[] = []
-  const counts = { user: 0, assistant: 0, sentinelStripped: 0, interruptedSkipped: 0, emptySkipped: 0 }
+  const counts = { user: 0, assistant: 0, sentinelStripped: 0, interrupted: 0, emptySkipped: 0 }
+  const interruptedIndexes: number[] = []
   turns.forEach((turn, i) => {
     const speaker = turn?.role === 'user' ? 'user' : turn?.role === 'agent' ? 'assistant' : null
     if (!speaker) return
@@ -143,7 +153,10 @@ export function utterancesFromTranscript(
     if (speaker === 'user' && rows.length === 0 && counts.sentinelStripped === 0 && text === SENTINEL_TEXT) {
       return void counts.sentinelStripped++
     }
-    if (speaker === 'assistant' && turn.interrupted === true) return void counts.interruptedSkipped++
+    if (speaker === 'assistant' && turn.interrupted === true) {
+      counts.interrupted++
+      interruptedIndexes.push(rows.length)
+    }
     counts[speaker]++
     rows.push({
       session_id: session.id,
@@ -156,5 +169,5 @@ export function utterancesFromTranscript(
       embedding: null,
     })
   })
-  return { rows, endedAt: new Date(callEndMs).toISOString(), counts }
+  return { rows, endedAt: new Date(callEndMs).toISOString(), counts, interruptedIndexes }
 }

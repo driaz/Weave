@@ -183,7 +183,8 @@ server (`src/agentSessions/`, migration 047). The client still creates the
 - **End:** the client POSTs `/api/voice-session-end` `{ voice_session_id }`
   with the user's JWT at hang-up. The server answers 202 and, in the
   background, reads the conversation from ElevenLabs
-  (`GET /v1/convai/conversations/{id}`), writes `voice_utterances`, appends a
+  (`GET /v1/convai/conversations/{id}`), writes `voice_utterances` (a reply
+  the user interrupted is stored with the part that was spoken), appends a
   `voice.agents.session_ended` entry holding ElevenLabs' own termination
   reason, sets `ended_at` and `end_reason`, deletes the session's
   `voice_working_memory` rows, starts deposits and fills embeddings.
