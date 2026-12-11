@@ -35,6 +35,8 @@ function makeDeps(overrides: Partial<VoiceSessionControllerDeps> = {}): {
     processing_log: [],
     summary: null,
     session_kind: 'real',
+    pipeline: 'app',
+    elevenlabs_conversation_id: null,
   }))
   const endSession = vi.fn(async () => ({}) as never)
   const writeUtterance = vi.fn(async () => ({
