@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify'
 import { SESSION_TOKEN_TTL_SECONDS, sessionSecretUsable, signSessionToken } from './customLlm/sessionToken.js'
+import { pipelineIsAgents } from './voicePipeline.js'
 
 // POST /api/voice-agent-token: what the app asks on Speak. The answer says
 // which voice pipeline to run. "agents" comes with a short-lived ElevenLabs
@@ -15,11 +16,6 @@ export const AGENT_MINT_TIMEOUT_MS = 5000
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const isUuid = (value: unknown): value is string => typeof value === 'string' && UUID_RE.test(value)
-
-/** The switch (Fly secret VOICE_PIPELINE). Anything but exactly 'agents' is the app's pipeline. */
-export function pipelineIsAgents(flag: string | undefined): boolean {
-  return flag === 'agents'
-}
 
 export type AgentCredential =
   | { ok: true; connection: 'webrtc'; conversationToken: string; conversationId: string | null }
@@ -70,7 +66,7 @@ export async function mintAgentCredential(
 
 export interface VoiceAgentTokenDeps {
   verifyUserToken: (token: string) => Promise<string | null>
-  getEnv: () => { pipeline?: string; customLlmEnabled?: string; apiKey?: string; agentId?: string; sessionSecret?: string }
+  getEnv: () => { pipeline?: string; apiKey?: string; agentId?: string; sessionSecret?: string }
   /** Service-role reads: RLS is bypassed, so the route compares every owner to the caller. */
   getSession: (id: string) => Promise<{ userId: string; anchorEdgeId: string | null; endedAt: string | null } | null>
   getBoard: (id: string) => Promise<{ userId: string } | null>
@@ -115,7 +111,6 @@ export function registerVoiceAgentTokenRoute(app: FastifyInstance, deps: VoiceAg
     // The switch is read before the body: while it says "app", that is the answer whatever was sent.
     const env = deps.getEnv()
     if (!pipelineIsAgents(env.pipeline)) return useApp('switch_off')
-    if (env.customLlmEnabled !== '1') return useApp('endpoint_disabled')
     if (!env.apiKey || !env.agentId || !sessionSecretUsable(env.sessionSecret)) return useApp('not_configured')
     const { apiKey, agentId, sessionSecret } = env
 

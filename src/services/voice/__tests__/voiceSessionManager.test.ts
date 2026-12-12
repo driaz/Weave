@@ -99,9 +99,13 @@ async function load() {
   return { ...manager, store: voiceSessionStore }
 }
 
-function setFlag(value: string | null) {
-  vi.stubGlobal('localStorage', { getItem: (key: string) => (key === 'weave.voicePipeline' ? value : null) })
+/** What the browser opt-in used to read. Nothing reads it now: the tests set it to show it changes nothing. */
+function setOldBrowserFlag(value: string | null) {
+  const getItem = vi.fn((key: string) => (key === 'weave.voicePipeline' ? value : null))
+  vi.stubGlobal('localStorage', { getItem })
+  return getItem
 }
+const SWITCH_OFF = { pipeline: 'app', reason: 'switch_off' }
 
 beforeEach(() => {
   vi.resetModules()
@@ -124,17 +128,14 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('Speak in a browser that has not opted in', () => {
-  it.each([
-    ['no flag', null],
-    ['weave.voicePipeline=app', 'app'],
-    ['an unknown value', 'yes'],
-  ])('runs the app pipeline and never calls the token route: %s', async (_name, flag) => {
-    setFlag(flag)
+describe('Speak while the server switch is off', () => {
+  beforeEach(() => mocks.requestAgentCredential.mockResolvedValue(SWITCH_OFF))
+
+  it('runs the app pipeline on the row it created, as before Agents', async () => {
     const { beginVoiceSession } = await load()
     await beginVoiceSession(SPEAK)
 
-    expect(mocks.requestAgentCredential).not.toHaveBeenCalled()
+    expect(mocks.requestAgentCredential).toHaveBeenCalledOnce()
     expect(mocks.sdkStartSession).not.toHaveBeenCalled()
     expect(mocks.controller.startSession).toHaveBeenCalledExactlyOnceWith({
       anchorEdgeId: EDGE,
@@ -149,11 +150,9 @@ describe('Speak in a browser that has not opted in', () => {
     })
     expect(mocks.vadInstances[0]!.start).toHaveBeenCalledOnce()
     expect(mocks.controller.releaseSession).not.toHaveBeenCalled()
-    expect(mocks.controller.logEvent).not.toHaveBeenCalled()
   })
 
   it('still runs the app pipeline when the session row could not be created', async () => {
-    setFlag(null)
     mocks.controller.startSession.mockReset().mockRejectedValueOnce(new Error('rpc failed'))
     const { beginVoiceSession } = await load()
     await beginVoiceSession(SPEAK)
@@ -162,7 +161,6 @@ describe('Speak in a browser that has not opted in', () => {
   })
 
   it('sends Stop, Close and Retry to the app pipeline', async () => {
-    setFlag(null)
     const { beginVoiceSession, voiceUserClickedStop, voiceUserClickedRetry, voiceUserClickedClose } = await load()
     await beginVoiceSession(SPEAK)
     const vad = mocks.vadInstances[0]!
@@ -176,9 +174,30 @@ describe('Speak in a browser that has not opted in', () => {
   })
 })
 
-describe('Speak in a browser that opted in, before a credential', () => {
-  beforeEach(() => setFlag('agents'))
+describe('the browser has no say in the pipeline', () => {
+  it.each([
+    ['no flag', null],
+    ['weave.voicePipeline=agents', 'agents'],
+    ['weave.voicePipeline=app', 'app'],
+  ])('the server is asked and obeyed, and localStorage is not read: %s', async (_name, flag) => {
+    const getItem = setOldBrowserFlag(flag)
+    const first = await load()
+    await first.beginVoiceSession(SPEAK)
+    expect(mocks.sdkStartSession).toHaveBeenCalledOnce()
+    expect(mocks.vadInstances).toHaveLength(0)
 
+    vi.resetModules()
+    mocks.requestAgentCredential.mockResolvedValue(SWITCH_OFF)
+    const second = await load()
+    await second.beginVoiceSession(SPEAK)
+    expect(mocks.requestAgentCredential).toHaveBeenCalledTimes(2)
+    expect(mocks.sdkStartSession).toHaveBeenCalledOnce()
+    expect(mocks.vadInstances).toHaveLength(1)
+    expect(getItem).not.toHaveBeenCalledWith('weave.voicePipeline')
+  })
+})
+
+describe('Speak, before a credential', () => {
   it('asks the token route for the row it just created', async () => {
     const { beginVoiceSession } = await load()
     await beginVoiceSession(SPEAK)
@@ -218,7 +237,7 @@ describe('Speak in a browser that opted in, before a credential', () => {
       expect.objectContaining({
         phase: 'voice.pipeline.selected',
         outcome,
-        detail: { pipeline: 'app', optedIn: true, reason },
+        detail: { pipeline: 'app', reason },
       }),
     )
   })
@@ -229,6 +248,20 @@ describe('Speak in a browser that opted in, before a credential', () => {
     await beginVoiceSession(SPEAK)
     expect(mocks.requestAgentCredential).not.toHaveBeenCalled()
     expect(mocks.vadInstances).toHaveLength(1)
+  })
+
+  it('ignores a second Speak while the row is still being created', async () => {
+    let created!: (id: string) => void
+    mocks.controller.startSession.mockReset().mockReturnValueOnce(new Promise((resolve) => (created = resolve)))
+    const { beginVoiceSession } = await load()
+    const first = beginVoiceSession(SPEAK)
+    await settle()
+    await beginVoiceSession(SPEAK)
+    expect(mocks.controller.startSession).toHaveBeenCalledOnce()
+    created(SESSION_1)
+    await first
+    expect(mocks.requestAgentCredential).toHaveBeenCalledOnce()
+    expect(mocks.sdkStartSession).toHaveBeenCalledOnce()
   })
 
   it('ignores a second Speak while the first is still choosing', async () => {
@@ -245,9 +278,7 @@ describe('Speak in a browser that opted in, before a credential', () => {
   })
 })
 
-describe('Speak in a browser that opted in, once the server answers agents', () => {
-  beforeEach(() => setFlag('agents'))
-
+describe('Speak, once the server answers agents', () => {
   it('runs the call on Agents and leaves the row to the server', async () => {
     const { beginVoiceSession, store } = await load()
     await beginVoiceSession(SPEAK)

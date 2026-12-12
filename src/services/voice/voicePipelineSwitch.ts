@@ -1,18 +1,14 @@
 /**
  * Which voice pipeline a Speak click runs, and the two media-server calls the
- * ElevenLabs Agents pipeline needs (step 5 of the Agents plan).
+ * ElevenLabs Agents pipeline needs.
  *
- * Agents runs only when BOTH hold: the media server answers pipeline "agents"
- * (VOICE_PIPELINE on Fly), and this browser has opted in. Without the opt-in
- * the token route is never called, so the app's own pipeline runs untouched.
- *
- *   localStorage.setItem('weave.voicePipeline', 'agents')  // opt in
- *   localStorage.setItem('weave.voicePipeline', 'app')     // always the app pipeline
- *   localStorage.removeItem('weave.voicePipeline')         // the app pipeline (the default)
+ * The media server decides, on every Speak click: its one switch is the Fly
+ * secret VOICE_PIPELINE (media-server/src/voicePipeline.ts). It answers
+ * "agents" with the credentials for the call, or "app" for the app's own
+ * pipeline. Nothing in the browser chooses; an error or a timeout is "app".
  */
 import { supabase } from '../supabaseClient'
 
-export const VOICE_PIPELINE_FLAG = 'weave.voicePipeline'
 /**
  * The media server gives ElevenLabs 5 s per mint call; allow for the hop. It
  * may make a second call when the first fails, so a late "agents" answer can
@@ -22,21 +18,6 @@ export const AGENT_TOKEN_TIMEOUT_MS = 6000
 const MEDIA_URL = 'https://weave-media.fly.dev'
 const AGENT_TOKEN_URL = `${MEDIA_URL}/api/voice-agent-token`
 const SESSION_END_URL = `${MEDIA_URL}/api/voice-session-end`
-
-export type VoicePipeline = 'app' | 'agents'
-
-/** Anything but exactly 'agents' is the app's pipeline. */
-export function parseVoicePipelineFlag(raw: string | null): VoicePipeline {
-  return (raw ?? '').trim().toLowerCase() === 'agents' ? 'agents' : 'app'
-}
-
-export function readVoicePipelineFlag(): VoicePipeline {
-  try {
-    return parseVoicePipelineFlag(localStorage.getItem(VOICE_PIPELINE_FLAG))
-  } catch {
-    return 'app'
-  }
-}
 
 /** What the ElevenLabs SDK starts the conversation with. */
 export type AgentCredential =

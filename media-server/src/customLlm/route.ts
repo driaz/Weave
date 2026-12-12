@@ -15,6 +15,7 @@ import {
 import { buildStableBlock, type SessionContext } from './sessionContext.js'
 import { readSessionToken, sessionSecretUsable, type SessionClaims } from './sessionToken.js'
 import type { SessionRecorder } from '../agentSessions/sessionLog.js'
+import { pipelineIsAgents } from '../voicePipeline.js'
 
 // An OpenAI-compatible chat-completions endpoint for an ElevenLabs Agents
 // custom LLM. ElevenLabs owns STT, turn detection, barge-in and TTS; this
@@ -63,10 +64,11 @@ export interface SharedMemoryStore {
 
 export interface CustomLlmDeps {
   /**
+   * `pipeline` is the voice switch (VOICE_PIPELINE): the route answers 404 unless it is 'agents'.
    * `fast` = '1' asks for Opus fast mode (same model, faster output, premium price).
    * `promptCache` = '1' moves the working-memory block behind the history so the history caches.
    */
-  getEnv: () => { enabled?: string; key?: string; sessionSecret?: string; fast?: string; promptCache?: string }
+  getEnv: () => { pipeline?: string; key?: string; sessionSecret?: string; fast?: string; promptCache?: string }
   /** Null when the prompt files could not be read: the route answers 503. */
   prompts: VoicePrompts | null
   embedQuery: (text: string, signal: AbortSignal) => Promise<number[]>
@@ -195,16 +197,16 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
 /**
- * POST /v1/chat/completions. 404 unless CUSTOM_LLM_ENABLED=1; 401 without the
- * shared secret in X-Weave-LLM-Key or as a bearer token; 401 without a valid
- * Weave session token (the X-Weave-Session header, or `weave_session` in the
- * extra body).
+ * POST /v1/chat/completions. 404 unless VOICE_PIPELINE=agents (the one voice
+ * switch, ../voicePipeline.ts); 401 without the shared secret in
+ * X-Weave-LLM-Key or as a bearer token; 401 without a valid Weave session
+ * token (the X-Weave-Session header, or `weave_session` in the extra body).
  */
 export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps): void {
   app.post('/v1/chat/completions', async (req, reply) => {
     const receivedAt = Date.now()
     const env = deps.getEnv()
-    if (env.enabled !== '1') return reply.code(404).send({ error: 'not found' })
+    if (!pipelineIsAgents(env.pipeline)) return reply.code(404).send({ error: 'not found' })
 
     const headerVal = req.headers['x-weave-llm-key']
     const bearer = req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7) : undefined

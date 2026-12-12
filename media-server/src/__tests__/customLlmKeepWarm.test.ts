@@ -152,7 +152,7 @@ const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 function build(overrides: Partial<CustomLlmDeps> = {}) {
   const lines: Record<string, unknown>[] = []
   const deps = {
-    getEnv: () => ({ enabled: '1', key: KEY, sessionSecret: SECRET }),
+    getEnv: () => ({ pipeline: 'agents', key: KEY, sessionSecret: SECRET }),
     prompts: { role: 'ROLE', cadenceOpening: 'OPENING', cadenceFollowup: 'FOLLOWUP' },
     embedQuery: vi.fn(async () => [1, 0]),
     matchNodes: vi.fn(async () => []),

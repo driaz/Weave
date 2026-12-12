@@ -193,10 +193,24 @@ server (`src/agentSessions/`, migration 047). The client still creates the
   becomes readable is ended as `error` after 60 minutes.
 - **Never twice:** utterances are written only when the session has none,
   the end entry only when the log has none, `ended_at` only when null.
-- **Switches:** none of its own. `CUSTOM_LLM_ENABLED` and `VOICE_PIPELINE`
-  decide whether an Agents call can start; the end route and the sweep stay
-  on so a call that started is always closed, and they act only on rows
-  labelled `agents`.
+- **Switch:** one, the Fly secret `VOICE_PIPELINE` (`src/voicePipeline.ts`),
+  read on every request. Only the exact value `agents` is on: the token
+  route hands out credentials and `/v1/chat/completions` answers. Anything
+  else, or unset, is off: the token route answers `pipeline: "app"`
+  (`reason: "switch_off"`), so Speak runs the app's own pipeline, and
+  `/v1/chat/completions` answers 404. The browser has no setting of its own.
+
+  ```bash
+  fly secrets set VOICE_PIPELINE=agents -a weave-media   # voice on Agents
+  fly secrets set VOICE_PIPELINE=app -a weave-media      # back to the app's pipeline
+  ```
+
+  Setting a secret restarts the machines on the same image (no build, no
+  merge, no Netlify deploy); a call in flight is cut. The end route and the
+  sweep are not behind the switch, so a call that started is always closed,
+  and they act only on rows labelled `agents`. `CUSTOM_LLM_ENABLED` is no
+  longer read; the server logs `custom_llm.stale_secret` at start while it
+  is still set.
 
 ## Scaling considerations
 

@@ -428,7 +428,7 @@ const TURN = [...OPENER, { role: 'assistant', content: 'A reply.' }, { role: 'us
 function endpoint(records: SessionRecorder | undefined, overrides: Partial<CustomLlmDeps> = {}) {
   const lines: Record<string, unknown>[] = []
   const deps = {
-    getEnv: () => ({ enabled: '1', key: KEY, sessionSecret: SECRET }),
+    getEnv: () => ({ pipeline: 'agents', key: KEY, sessionSecret: SECRET }),
     prompts: { role: 'ROLE', cadenceOpening: 'OPENING', cadenceFollowup: 'FOLLOWUP' },
     embedQuery: vi.fn(async () => [1, 0]),
     matchNodes: vi.fn(async () => []),
@@ -580,7 +580,7 @@ describe('POST /v1/chat/completions: the session’s own record', () => {
     // A conversation id is only ever taken from a request that carried a valid session token.
     expect(records.seeConversation).not.toHaveBeenCalled()
     expect(deps.callAnthropic).not.toHaveBeenCalled()
-    const off = endpoint(records, { getEnv: () => ({ enabled: '0', key: KEY, sessionSecret: SECRET }) })
+    const off = endpoint(records, { getEnv: () => ({ pipeline: 'app', key: KEY, sessionSecret: SECRET }) })
     expect((await off.post(TURN)).statusCode).toBe(404)
     expect(records.seeConversation).not.toHaveBeenCalled()
   })
@@ -616,7 +616,7 @@ describe('POST /v1/chat/completions: the session’s own record', () => {
 // ---------------------------------------------------------------------------
 // The token route's label.
 
-const ENV = { pipeline: 'agents', customLlmEnabled: '1', apiKey: 'el-key', agentId: 'agent_1', sessionSecret: SECRET }
+const ENV = { pipeline: 'agents', apiKey: 'el-key', agentId: 'agent_1', sessionSecret: SECRET }
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 
 function tokenRoute(overrides: Partial<VoiceAgentTokenDeps> = {}, mint: { token?: () => Response } = {}) {
@@ -676,7 +676,7 @@ describe('POST /api/voice-agent-token: the pipeline label', () => {
   it('labels nothing unless the answer is "agents"', async () => {
     const cases: Partial<VoiceAgentTokenDeps>[] = [
       { getEnv: () => ({ ...ENV, pipeline: undefined }) },
-      { getEnv: () => ({ ...ENV, customLlmEnabled: '0' }) },
+      { getEnv: () => ({ ...ENV, pipeline: 'app' }) },
       { getSession: vi.fn(async () => ({ userId: 'eeeeeeee-5555-4555-8555-555555555555', anchorEdgeId: EDGE, endedAt: null })) },
       { getSession: vi.fn(async () => ({ userId: USER, anchorEdgeId: EDGE, endedAt: '2026-12-10T10:00:00Z' })) },
       { getSession: vi.fn(async () => ({ userId: USER, anchorEdgeId: null, endedAt: null })) },
