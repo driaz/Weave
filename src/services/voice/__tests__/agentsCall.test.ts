@@ -7,10 +7,12 @@ import {
   AGENTS_OPENING_MESSAGE,
   SPEECH_PAUSE_HOLD_MS,
   WEAVE_PROBE_VALUE,
+  YOUR_TURN_DELAY_MS,
   createAgentsCall,
   type AgentsSdkStartOptions,
 } from '../agentsCall'
 import { TURN_NUDGE_MS } from '../turnNudge'
+import { VOICE_CARD_HOLD_KEY, VOICE_CARD_YOUR_TURN_KEY } from '../voiceCardTiming'
 import type { AgentConnection } from '../voicePipelineSwitch'
 import { createVoiceSessionStore, type VoiceSessionStatus } from '../voiceSessionStore'
 
@@ -447,9 +449,9 @@ describe('a call that ends by itself', () => {
   })
 })
 
-describe("the card's timing on an Agents call", () => {
-  /** The production timing: a 1.2 s hold on pauses, "Your turn" after 4 s of silence. */
-  const timed = () => harness({ speechPauseHoldMs: undefined, turnNudgeMs: undefined })
+describe("the card's timing on an Agents call, with a 4 s delay before \"Your turn\"", () => {
+  /** The default 1.2 s hold on pauses, and "Your turn" as a reminder after 4 s of silence. */
+  const timed = () => harness({ speechPauseHoldMs: undefined, turnNudgeMs: TURN_NUDGE_MS })
   const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms)
   /** Claude's audio goes quiet and stays quiet past the hold. */
   async function replyEnds(h: ReturnType<typeof harness>) {
@@ -464,8 +466,9 @@ describe("the card's timing on an Agents call", () => {
     vi.useRealTimers()
   })
 
-  it('holds for 1.2 s and reminds after 4 s by default', () => {
+  it('the hold is 1.2 s, "Your turn" has no delay by default, and a reminder waits 4 s unless told otherwise', () => {
     expect(SPEECH_PAUSE_HOLD_MS).toBe(1200)
+    expect(YOUR_TURN_DELAY_MS).toBe(0)
     expect(TURN_NUDGE_MS).toBe(4000)
   })
 
@@ -654,5 +657,130 @@ describe("the card's timing on an Agents call", () => {
     expect(h.store.getState().status).toBe('listening')
     expect(h.store.getState().turnPromptHeld).toBeUndefined()
     expect(vi.getTimerCount()).toBe(0)
+  })
+})
+
+describe("the card's timing on an Agents call, by default and with the browser's overrides", () => {
+  /** Neither timing passed: the browser's overrides, else the defaults. */
+  const byDefault = () => harness({ speechPauseHoldMs: undefined, turnNudgeMs: undefined })
+  const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms)
+  const cardTiming = (h: ReturnType<typeof harness>) =>
+    (h.events('voice.session.started')[0] as { metadata: { cardTiming: unknown } }).metadata.cardTiming
+  function setOverrides(values: Record<string, string>) {
+    vi.stubGlobal('localStorage', { getItem: (key: string) => values[key] ?? null })
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  it('shows "Your turn" the moment the hold ends: the card never leaves the screen', async () => {
+    const h = byDefault()
+    await h.connect()
+    h.statuses.length = 0
+
+    h.sdk().onModeChange({ mode: 'listening' })
+    await pass(SPEECH_PAUSE_HOLD_MS - 1)
+    expect(h.store.getState().status).toBe('assistant_speaking')
+    await pass(1)
+    expect(h.statuses).toEqual(['listening'])
+    expect(h.store.getState().turnPromptHeld).toBeUndefined()
+
+    // No reminder is running and nothing changes later.
+    expect(vi.getTimerCount()).toBe(0)
+    await pass(30_000)
+    expect(h.statuses).toEqual(['listening'])
+    expect(h.conversation.getInputVolume).not.toHaveBeenCalled()
+  })
+
+  it('still holds through a pause between sentences', async () => {
+    const h = byDefault()
+    await h.connect()
+    h.statuses.length = 0
+    h.sdk().onModeChange({ mode: 'listening' })
+    await pass(800)
+    h.sdk().onModeChange({ mode: 'speaking' })
+    await pass(10_000)
+    expect(h.statuses).toEqual([])
+  })
+
+  it('shows "Your turn" at once when the user interrupts', async () => {
+    const h = byDefault()
+    await h.connect()
+    h.sdk().onInterruption()
+    expect(h.store.getState().status).toBe('listening')
+    expect(h.store.getState().turnPromptHeld).toBeUndefined()
+  })
+
+  it('goes "Your turn", "Thinking", "Claude is speaking" through a user turn', async () => {
+    const h = byDefault()
+    await h.connect()
+    h.sdk().onModeChange({ mode: 'listening' })
+    await pass(SPEECH_PAUSE_HOLD_MS)
+    h.statuses.length = 0
+    h.sdk().onMessage({ role: 'user' })
+    h.sdk().onModeChange({ mode: 'speaking' })
+    expect(h.statuses).toEqual(['user_speaking', 'processing_user_turn', 'assistant_speaking'])
+  })
+
+  it('records the timing the call ran with in voice.session.started', async () => {
+    const h = byDefault()
+    await h.connect()
+    expect(cardTiming(h)).toEqual({ holdMs: 1200, yourTurnMs: 0 })
+  })
+
+  it("uses the browser's overrides for both timings, and records them", async () => {
+    setOverrides({ [VOICE_CARD_HOLD_KEY]: '300', [VOICE_CARD_YOUR_TURN_KEY]: '1000' })
+    const h = byDefault()
+    await h.connect()
+    expect(cardTiming(h)).toEqual({ holdMs: 300, yourTurnMs: 1000 })
+
+    h.sdk().onModeChange({ mode: 'listening' })
+    await pass(299)
+    expect(h.store.getState().status).toBe('assistant_speaking')
+    await pass(1)
+    // With a delay the card is off screen first.
+    expect(h.store.getState()).toMatchObject({ status: 'listening', turnPromptHeld: true })
+    await pass(700)
+    expect(h.store.getState().turnPromptHeld).toBe(true)
+    await pass(300)
+    expect(h.store.getState().turnPromptHeld).toBeUndefined()
+  })
+
+  it('an override of 0 for the hold makes the card follow the SDK at once', async () => {
+    setOverrides({ [VOICE_CARD_HOLD_KEY]: '0' })
+    const h = byDefault()
+    await h.connect()
+    h.sdk().onModeChange({ mode: 'listening' })
+    expect(h.store.getState().status).toBe('listening')
+  })
+
+  it('ignores override values that are not whole milliseconds in range', async () => {
+    setOverrides({ [VOICE_CARD_HOLD_KEY]: 'fast', [VOICE_CARD_YOUR_TURN_KEY]: '-5' })
+    const h = byDefault()
+    await h.connect()
+    expect(cardTiming(h)).toEqual({ holdMs: 1200, yourTurnMs: 0 })
+  })
+
+  it('falls back to the defaults when localStorage cannot be read', async () => {
+    vi.stubGlobal('localStorage', {
+      getItem: () => {
+        throw new Error('SecurityError')
+      },
+    })
+    const h = byDefault()
+    await h.connect()
+    expect(cardTiming(h)).toEqual({ holdMs: 1200, yourTurnMs: 0 })
+  })
+
+  it('a timing passed to the call wins over the override', async () => {
+    setOverrides({ [VOICE_CARD_HOLD_KEY]: '300', [VOICE_CARD_YOUR_TURN_KEY]: '1000' })
+    const h = harness({ speechPauseHoldMs: 50, turnNudgeMs: 0 })
+    await h.connect()
+    expect(cardTiming(h)).toEqual({ holdMs: 50, yourTurnMs: 0 })
   })
 })

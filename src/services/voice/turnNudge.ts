@@ -1,10 +1,14 @@
 /**
- * Decides when an Agents call shows "Your turn".
+ * "Your turn" as a reminder on an Agents call.
  *
- * On Agents the silence after Claude's reply is the cue to speak, so the card
- * stays quiet. "Your turn" is a reminder: it is due once nobody has spoken
- * for a few seconds. The microphone has to be quiet for that time too, so the
- * reminder does not appear while the user is mid-answer.
+ * Only used when a delay before "Your turn" is set (agentsCall's
+ * YOUR_TURN_DELAY_MS, or the browser's override); with no delay the card
+ * reads "Your turn" as soon as Claude's reply is over and this is not created.
+ *
+ * With a delay, the card is off screen after Claude's reply and "Your turn"
+ * is due once nobody has spoken for that long. The microphone has to be quiet
+ * for that time too, so the reminder does not appear while the user is
+ * mid-answer.
  *
  * Nothing says what the meter reads in a quiet room (noise suppression,
  * hardware), so speech is judged against the quietest level seen on the
