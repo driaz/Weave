@@ -17,7 +17,7 @@
  * goes quiet, which happens between sentences, and it has no signal for "the
  * reply is over". So "Claude is speaking" is held through a short pause; only
  * a longer silence, or an interruption, ends the reply on the card. The card
- * is then quiet, and "Your turn" is a reminder that comes later (turnNudge).
+ * then goes away, and comes back as "Your turn" only as a reminder (turnNudge).
  */
 import { createNodeLogger } from '../../utils/logger'
 import { trackEvent } from '../eventTracker'
@@ -156,7 +156,7 @@ export function createAgentsCall(opts: AgentsCallOptions): AgentsCall {
     finish('error', { kind: error.kind, message: error.message })
   }
 
-  /** Claude's reply is over on the card: quiet, with "Your turn" to come if the silence lasts. */
+  /** Claude's reply is over: the card goes away, with "Your turn" to come if the silence lasts. */
   function endAssistantTurn(): void {
     clearPause()
     if (store.getState().status !== 'assistant_speaking') return
