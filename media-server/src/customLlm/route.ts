@@ -300,12 +300,14 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
         return fallback
       })
     // The anchor edge's endpoints and neighbours are already on screen; deleted nodes' embeddings are dropped.
+    // The RPC caps before the seen filter runs, so the cap is raised by the number
+    // of nodes already surfaced: planTurn then keeps NODE_K new ones.
     let nodesMs: number | null = null
-    const nodeBand = async (queryVector: number[]) => {
+    const nodeBand = async (queryVector: number[], seenCount: number) => {
       const startedAt = Date.now()
       const rows = await bounded('nodes', [] as NodeRow[], (signal) =>
         deps.matchNodes(
-          { queryVector, boardId, cap: NODE_K, excludedNodeIds: context.excludedNodeIds, liveNodeIds: context.liveNodeIds },
+          { queryVector, boardId, cap: NODE_K + seenCount, excludedNodeIds: context.excludedNodeIds, liveNodeIds: context.liveNodeIds },
           signal,
         ),
       )
@@ -348,14 +350,15 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
       userVector = await bounded('embed', null as number[] | null, (signal) => deps.embedQuery(latest, signal))
       embedMs = Date.now() - receivedAt
       if (userVector) {
-        queryVector = blendQueryVectors(userVector, (await priorLoading).lastUserVector)
-        nodeRows = await nodeBand(queryVector)
+        const before = await priorLoading
+        queryVector = blendQueryVectors(userVector, before.lastUserVector)
+        nodeRows = await nodeBand(queryVector, before.seenNodes.length)
         deposits = rankDeposits(await corpus, queryVector)
       }
     } else if (isOpener && context.edgeVector) {
       // The app's opener: the query is the anchor edge's stored embedding, no embed call.
       queryVector = context.edgeVector
-      nodeRows = await nodeBand(queryVector)
+      nodeRows = await nodeBand(queryVector, 0)
     }
     const prior = await priorLoading
     const plan = planTurn(prior, nodeRows, deposits, userVector)
