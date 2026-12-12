@@ -16,11 +16,12 @@
  * the voice session opens regardless, and subsequent recordUtterance
  * calls log to processing_log if the controller never started.
  *
- * ElevenLabs Agents (step 5): after the row exists, a browser that has
- * opted in (voicePipelineSwitch.ts) asks the media server which pipeline
- * to run. Only an "agents" answer starts an AgentsCall instead of the
- * VadController; anything else runs the app's pipeline below on the same
- * row, exactly as a browser that has not opted in.
+ * ElevenLabs Agents: after the row exists, every Speak click asks the
+ * media server which pipeline to run (voicePipelineSwitch.ts; the switch
+ * is VOICE_PIPELINE on Fly). Only an "agents" answer starts an AgentsCall
+ * instead of the VadController; anything else (the server said "app", an
+ * error, a timeout, no row to ask about) runs the app's pipeline below on
+ * the same row.
  */
 
 import {
@@ -31,14 +32,14 @@ import {
 import { voiceSessionStore } from './voiceSessionStore'
 import { voiceSessionController } from './voiceSessionController'
 import { createAgentsCall, type AgentsCall } from './agentsCall'
-import { readVoicePipelineFlag, requestAgentCredential } from './voicePipelineSwitch'
+import { requestAgentCredential } from './voicePipelineSwitch'
 import type { AnchorHint, BoardSnapshot } from '../../persistence'
 
 let activeController: VadController | null = null
 let activeAgentsCall: AgentsCall | null = null
 /** What the Agents call was started from: Retry after an error starts a fresh session with it. */
 let agentsCallInput: BeginVoiceSessionInput | null = null
-/** An opted-in browser is between the Speak click and knowing its pipeline. */
+/** Between the Speak click and knowing which pipeline runs. */
 let choosingPipeline = false
 
 voiceSessionStore.subscribe((state, prev) => {
@@ -68,10 +69,7 @@ export async function beginVoiceSession(
   if (activeController || activeAgentsCall || choosingPipeline) return
   if (voiceSessionStore.getState().status !== 'idle') return
 
-  // Read once per Speak click. Without the opt-in nothing below differs
-  // from the app's pipeline and the token route is never called.
-  const optedIntoAgents = readVoicePipelineFlag() === 'agents'
-  choosingPipeline = optedIntoAgents
+  choosingPipeline = true
 
   // Phase 8: persistence session FIRST. Awaited so the controller has
   // its session id and counters initialized by the time the opening
@@ -100,20 +98,18 @@ export async function beginVoiceSession(
     )
   }
 
-  if (optedIntoAgents) {
-    let agentsCall: AgentsCall | null = null
-    try {
-      // No row, nothing for the server to label: the app's pipeline.
-      if (sessionId) agentsCall = await chooseAgentsCall(sessionId, opts)
-    } finally {
-      choosingPipeline = false
-    }
-    if (agentsCall) {
-      activeAgentsCall = agentsCall
-      agentsCallInput = opts
-      await agentsCall.start()
-      return
-    }
+  let agentsCall: AgentsCall | null = null
+  try {
+    // No row, nothing for the server to label: the app's pipeline.
+    if (sessionId) agentsCall = await chooseAgentsCall(sessionId, opts)
+  } finally {
+    choosingPipeline = false
+  }
+  if (agentsCall) {
+    activeAgentsCall = agentsCall
+    agentsCallInput = opts
+    await agentsCall.start()
+    return
   }
 
   const controller = new VadController(vadOpts)
@@ -142,7 +138,7 @@ async function chooseAgentsCall(
       phase: 'voice.pipeline.selected',
       outcome: answer.reason === 'switch_off' ? 'success' : 'degraded',
       ts: new Date().toISOString(),
-      detail: { pipeline: 'app', optedIn: true, reason: answer.reason },
+      detail: { pipeline: 'app', reason: answer.reason },
       durationMs: Math.round(performance.now() - askedAt),
     })
     return null

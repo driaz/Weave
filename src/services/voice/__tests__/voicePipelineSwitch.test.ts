@@ -1,9 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   AGENT_TOKEN_TIMEOUT_MS,
-  VOICE_PIPELINE_FLAG,
-  parseVoicePipelineFlag,
-  readVoicePipelineFlag,
   requestAgentCredential,
   requestVoiceSessionEnd,
 } from '../voicePipelineSwitch'
@@ -21,35 +18,6 @@ const deps = (fetchImpl: typeof fetch) => ({ getAccessToken: async () => 'jwt-ab
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
-})
-
-describe('the weave.voicePipeline flag', () => {
-  it('opts in only on exactly "agents"', () => {
-    expect(parseVoicePipelineFlag('agents')).toBe('agents')
-    expect(parseVoicePipelineFlag(' Agents ')).toBe('agents')
-    expect(parseVoicePipelineFlag('app')).toBe('app')
-    expect(parseVoicePipelineFlag(null)).toBe('app')
-    expect(parseVoicePipelineFlag('')).toBe('app')
-    expect(parseVoicePipelineFlag('1')).toBe('app')
-    expect(parseVoicePipelineFlag('true')).toBe('app')
-  })
-
-  it('reads localStorage, and is the app pipeline when there is no flag or no storage', () => {
-    const values = new Map<string, string>()
-    vi.stubGlobal('localStorage', { getItem: (key: string) => values.get(key) ?? null })
-    expect(readVoicePipelineFlag()).toBe('app')
-    values.set(VOICE_PIPELINE_FLAG, 'agents')
-    expect(readVoicePipelineFlag()).toBe('agents')
-    values.set(VOICE_PIPELINE_FLAG, 'app')
-    expect(readVoicePipelineFlag()).toBe('app')
-
-    vi.stubGlobal('localStorage', {
-      getItem: () => {
-        throw new Error('storage is blocked')
-      },
-    })
-    expect(readVoicePipelineFlag()).toBe('app')
-  })
 })
 
 describe('requestAgentCredential', () => {
