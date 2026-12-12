@@ -31,8 +31,9 @@
  *     transition out of processing_user_turn. setSubstep() outside that
  *     state throws.
  *   - turnPromptHeld marks a stay in listening that began with
- *     playbackEndedNaturally({ holdTurnPrompt: true }): the card shows no
- *     "Your turn" until showTurnPrompt(). Only the Agents call asks for it.
+ *     playbackEndedNaturally({ holdTurnPrompt: true }): the card is off
+ *     screen until showTurnPrompt() brings it back as "Your turn", or the
+ *     turn moves on. Only the Agents call asks for it.
  *     It is absent, not false, on every other state, and any change of
  *     status clears it.
  */
@@ -79,7 +80,7 @@ export interface VoiceSessionState {
   substep: VoiceSessionSubstep | null
   sessionId: string | null
   turnId: string | null
-  /** Listening, with "Your turn" held back until showTurnPrompt(). Absent otherwise. */
+  /** Listening, with the card and its "Your turn" held back until showTurnPrompt(). Absent otherwise. */
   turnPromptHeld?: boolean
 }
 

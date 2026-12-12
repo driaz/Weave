@@ -5,7 +5,7 @@ import {
   voiceUserClickedStop,
 } from '../../services/voice/voiceSessionManager'
 import type { VoiceSessionStatus } from '../../services/voice/voiceSessionStore'
-import { voiceStateLabel } from './voiceStateLabel'
+import { isVoiceCardVisible, voiceStateLabel } from './voiceStateLabel'
 
 const ACCENT = 'var(--w-standard-accent)'
 const ACCENT_HEX = '#c9942f'
@@ -172,7 +172,7 @@ function resolveHybridAction(
 
 export function VoiceSessionCard() {
   const state = useVoiceSession()
-  if (state.status === 'idle') return null
+  if (!isVoiceCardVisible(state)) return null
 
   const isError = state.status === 'error'
   const recoverable = state.error?.recoverable ?? false
