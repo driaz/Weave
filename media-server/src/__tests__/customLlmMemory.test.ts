@@ -34,6 +34,14 @@ describe('parseTurnMemory', () => {
     expect(parseTurnMemory({ bullets: [], seenNodes: [], seenDeposits: [] })).toEqual(EMPTY_MEMORY)
   })
 
+  it('keeps the node of each bullet, and reads a list that does not line up as no nodes', () => {
+    const two = { ...MEMORY, bullets: ['- A post about courage.', '- A deposit.'] }
+    expect(parseTurnMemory({ ...two, bulletNodes: ['n1', null] })?.bulletNodes).toEqual(['n1', null])
+    // A memory written before the field existed has none: its bullets are never traced to a node.
+    expect(parseTurnMemory(two)?.bulletNodes).toBeUndefined()
+    for (const bulletNodes of [['n1'], ['n1', 7], 'n1']) expect(parseTurnMemory({ ...two, bulletNodes })?.bulletNodes).toEqual([null, null])
+  })
+
   it('refuses anything that is not a whole memory', () => {
     const broken: unknown[] = [
       null,
@@ -286,7 +294,7 @@ describe('POST /v1/chat/completions: what is written to the table', () => {
       sessionId: SESSION,
       key: memoryKey(SESSION, ['One.']),
       userTurn: 1,
-      memory: { bullets: ['- A post about courage.'], seenNodes: ['n1'], seenDeposits: [], lastUserVector: [1, 0] },
+      memory: { bullets: ['- A post about courage.'], bulletNodes: ['n1'], seenNodes: ['n1'], seenDeposits: [], lastUserVector: [1, 0] },
     })
     expect(rows.size).toBe(1)
     await vi.waitFor(() => expect(m.turnLine()).toMatchObject({ memoryWrite: 'ok' }))

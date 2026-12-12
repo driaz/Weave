@@ -156,7 +156,7 @@ describe('parity with the client voice path', () => {
     const related = client.buildRelatedMaterial([NODES[0], NODES[1]] as client.RetrievalRow[]) ?? undefined
     const base = { role: 'r', cadence: 'c', connectionContext: 'x', nodeContent: 'y' }
     expect(first.volatile).toBe(buildSystemBlocks({ ...base, relatedMaterial: related })[2])
-    expect(first.counts).toEqual({ relatedNodes: 2, admittedDeposits: 2, memoryBullets: 0, nodesReturned: 3, nodesAboveFloor: 2, nodesAlreadySurfaced: 0 })
+    expect(first.counts).toEqual({ relatedNodes: 2, admittedDeposits: 2, memoryBullets: 0, nodesReturned: 3, nodesAboveFloor: 2, nodesAlreadySurfaced: 0, nodesDropped: 0 })
 
     // Turn 2: the same rows come back; nothing is new, everything is SURFACED.
     const memory = new Map<string, client.WorkingMemoryEntry>()
@@ -206,6 +206,67 @@ describe('planTurn', () => {
     expect(plan.counts.relatedNodes).toBe(server.NODE_K)
     expect(plan.next.seenNodes).toEqual(rows.slice(0, server.NODE_K).map((r) => r.ref_id))
     expect(plan.volatile).not.toContain(`Card number ${String(server.NODE_K)}.`)
+  })
+
+  describe('a node whose bullet the cap dropped', () => {
+    // Each bullet is 600 characters: thirteen fit under the cap and a fourteenth pushes the oldest out.
+    const wide = (id: string): server.NodeRow => ({ ref_id: id, content: `${id} ${'x'.repeat(598 - id.length - 1)}`, similarity: 0.9 })
+    const deposit = (id: string): server.DepositRow => ({ id, body: `${id} ${'y'.repeat(598 - id.length - 1)}`, embedding: [1] })
+    const crowd = ['a', 'b', 'c', 'd', 'e', 'f'].map(wide)
+    const fillers = ['f0', 'f1', 'f2', 'f3', 'f4', 'f5'].map(deposit)
+    const oldBullet = server.formatBullet(wide('old').content)
+    /** `old` surfaces first; six nodes and six deposits fill memory to the cap; one more deposit pushes `old` out. */
+    const afterDrop = (start: (m: server.TurnMemory) => server.TurnMemory = (m) => m) => {
+      const first = server.planTurn(server.EMPTY_MEMORY, [wide('old')], [], [1])
+      const full = server.planTurn(start(first.next), [wide('old'), ...crowd], fillers, [1])
+      return { first, full, dropped: server.planTurn(full.next, [], [deposit('last')], [1]) }
+    }
+
+    it('leaves the seen set with its bullet and is counted on the turn line', () => {
+      const { first, full, dropped } = afterDrop()
+      expect(first.next.seenNodes).toEqual(['old'])
+      expect(full.next.bullets).toHaveLength(13)
+      expect(full.next.seenNodes).toContain('old')
+      expect(full.counts).toMatchObject({ relatedNodes: 6, nodesAlreadySurfaced: 1, nodesDropped: 0 })
+      expect(dropped.next.bullets).toHaveLength(13)
+      expect(dropped.next.bullets).not.toContain(oldBullet)
+      expect(dropped.next.seenNodes).toEqual(['a', 'b', 'c', 'd', 'e', 'f'])
+      expect(dropped.counts.nodesDropped).toBe(1)
+      // Every bullet still in memory has its node beside it; deposits have none.
+      expect(dropped.next.bulletNodes).toHaveLength(dropped.next.bullets.length)
+      expect(dropped.next.bulletNodes?.filter((n) => n !== null)).toEqual(dropped.next.seenNodes)
+    })
+
+    it('surfaces again as RELATED MATERIAL on a later turn where it clears the floor', () => {
+      const again = server.planTurn(afterDrop().dropped.next, [wide('old'), wide('a')], [], [1])
+      expect(again.volatile.split('SURFACED THIS SESSION')[0]).toContain(oldBullet)
+      expect(again.counts).toMatchObject({ relatedNodes: 1, nodesAlreadySurfaced: 1 })
+      expect(again.next.seenNodes).toContain('old')
+    })
+
+    it('stays out while it is below the floor', () => {
+      const again = server.planTurn(afterDrop().dropped.next, [{ ...wide('old'), similarity: server.NODE_FLOOR - 0.01 }], [], [1])
+      expect(again.volatile).not.toContain('RELATED MATERIAL')
+      expect(again.next.seenNodes).not.toContain('old')
+    })
+
+    it('does not release a deposit: a dropped deposit is still seen and is not admitted again', () => {
+      const first = server.planTurn(server.EMPTY_MEMORY, [], [deposit('dep')], [1])
+      const full = server.planTurn(first.next, crowd, fillers, [1])
+      const dropped = server.planTurn(full.next, [], [deposit('last')], [1])
+      expect(dropped.next.bullets).not.toContain(server.formatBullet(deposit('dep').body))
+      expect(dropped.next.seenDeposits).toContain('dep')
+      const again = server.planTurn(dropped.next, [], [deposit('dep')], [1])
+      expect(again.counts.admittedDeposits).toBe(0)
+    })
+
+    it('leaves a memory written before bulletNodes existed as it was: its nodes stay seen', () => {
+      const { dropped } = afterDrop((m) => ({ bullets: m.bullets, seenNodes: m.seenNodes, seenDeposits: m.seenDeposits, lastUserVector: m.lastUserVector }))
+      expect(dropped.next.bullets).not.toContain(oldBullet)
+      expect(dropped.next.seenNodes).toContain('old')
+      expect(dropped.counts.nodesDropped).toBe(0)
+      expect(dropped.next.bulletNodes).toHaveLength(dropped.next.bullets.length)
+    })
   })
 })
 

@@ -45,6 +45,13 @@ export interface DepositRow {
 /** What one turn leaves for the next: surfaced bullets, what has been seen, and the raw user vector. */
 export interface TurnMemory {
   bullets: string[]
+  /**
+   * Beside `bullets`: the node each bullet came from, null for a deposit.
+   * Absent in a memory written before this field existed; its bullets are
+   * then treated as having no node.
+   */
+  bulletNodes?: (string | null)[]
+  /** Nodes whose bullet is in `bullets` now. A node whose bullet the cap dropped leaves this list and can surface again. */
   seenNodes: string[]
   seenDeposits: string[]
   lastUserVector: number[] | null
@@ -57,11 +64,19 @@ const isStrings = (value: unknown): value is string[] => Array.isArray(value) &&
 /** A TurnMemory read back from storage; null unless every field has its shape. */
 export function parseTurnMemory(value: unknown): TurnMemory | null {
   if (typeof value !== 'object' || value === null) return null
-  const { bullets, seenNodes, seenDeposits, lastUserVector } = value as Record<string, unknown>
+  const { bullets, bulletNodes, seenNodes, seenDeposits, lastUserVector } = value as Record<string, unknown>
   const vector = lastUserVector ?? null
   if (!isStrings(bullets) || !isStrings(seenNodes) || !isStrings(seenDeposits)) return null
   if (vector !== null && !(Array.isArray(vector) && vector.every((n) => typeof n === 'number'))) return null
-  return { bullets, seenNodes, seenDeposits, lastUserVector: vector as number[] | null }
+  const memory: TurnMemory = { bullets, seenNodes, seenDeposits, lastUserVector: vector as number[] | null }
+  if (bulletNodes !== undefined) memory.bulletNodes = bulletNodesFor(bullets, bulletNodes)
+  return memory
+}
+
+/** `bulletNodes` when it lines up with `bullets`; otherwise no bullet has a node. */
+function bulletNodesFor(bullets: string[], value: unknown): (string | null)[] {
+  const usable = Array.isArray(value) && value.length === bullets.length && value.every((v) => v === null || typeof v === 'string')
+  return usable ? [...(value as (string | null)[])] : bullets.map(() => null)
 }
 
 /** Recency-weighted blend of this and the prior user-utterance embedding; current alone when there is no usable prior. */
@@ -131,17 +146,21 @@ export interface TurnPlan {
     relatedNodes: number
     admittedDeposits: number
     memoryBullets: number
-    /** Why relatedNodes is what it is: rows the RPC returned, those at or above the floor, and those of them surfaced on an earlier turn. */
+    /** Why relatedNodes is what it is: rows the RPC returned, those at or above the floor, and those of them still in working memory from an earlier turn. */
     nodesReturned: number
     nodesAboveFloor: number
     nodesAlreadySurfaced: number
+    /** Nodes whose bullet the cap dropped this turn: they can surface again. */
+    nodesDropped: number
   }
 }
 
 /**
  * One turn of working memory, in the client's order: SURFACED THIS SESSION is
  * what prior turns surfaced; this turn's new nodes render as RELATED MATERIAL;
- * new nodes and the new top deposits enter memory for the next turn.
+ * new nodes and the new top deposits enter memory for the next turn. A node
+ * is held back only while its bullet is in memory: once the cap drops the
+ * bullet, the node can surface again on a turn where it clears the floor.
  */
 export function planTurn(
   prior: TurnMemory,
@@ -170,24 +189,34 @@ export function planTurn(
   }
 
   const bullets = [...prior.bullets]
+  const bulletNodes = bulletNodesFor(prior.bullets, prior.bulletNodes)
   if (related) {
     bullets.push(...nodeLines)
-    for (const r of novelNodes) seenNodes.add(r.ref_id)
+    for (const r of novelNodes) {
+      bulletNodes.push(r.ref_id)
+      seenNodes.add(r.ref_id)
+    }
   }
   for (const d of novelDeposits) {
     bullets.push(formatBullet(d.body))
+    bulletNodes.push(null)
     seenDeposits.add(d.id)
   }
   // Same guard as the client: past the cap, the oldest bullets go first.
+  // Unlike the client, a node that loses its bullet here is no longer seen.
   let total = bullets.reduce((n, b) => n + b.length, 0)
+  let nodesDropped = 0
   while (total > WORKING_MEMORY_MAX_CHARS && bullets.length > 1) {
     total -= bullets.shift()?.length ?? 0
+    const node = bulletNodes.shift()
+    if (node && seenNodes.delete(node)) nodesDropped++
   }
 
   return {
     volatile: sections.length > 0 ? `\n\n${sections.join('\n\n')}` : '',
     next: {
       bullets,
+      bulletNodes,
       seenNodes: [...seenNodes],
       seenDeposits: [...seenDeposits],
       lastUserVector: userVector ?? prior.lastUserVector,
@@ -199,6 +228,7 @@ export function planTurn(
       nodesReturned: nodeRows.length,
       nodesAboveFloor: aboveFloor.length,
       nodesAlreadySurfaced: aboveFloor.length - unseenNodes.length,
+      nodesDropped,
     },
   }
 }
