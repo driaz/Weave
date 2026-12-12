@@ -367,7 +367,7 @@ const anthropicReply = () =>
 function build(overrides: Partial<CustomLlmDeps> = {}) {
   const lines: Record<string, unknown>[] = []
   const deps = {
-    getEnv: () => ({ enabled: '1', key: KEY, sessionSecret: SECRET }),
+    getEnv: () => ({ pipeline: 'agents', key: KEY, sessionSecret: SECRET }),
     prompts: PROMPTS,
     embedQuery: vi.fn(async () => [1, 0]),
     matchNodes: vi.fn(async () => NODES),
@@ -592,7 +592,7 @@ describe('POST /v1/chat/completions: the T1 line', () => {
   })
 
   it('says so when the secret is not configured, and when there is no probe or extra body', async () => {
-    const { app, lines } = build({ getEnv: () => ({ enabled: '1', key: KEY }) })
+    const { app, lines } = build({ getEnv: () => ({ pipeline: 'agents', key: KEY }) })
     expect((await post(app, OPENER)).statusCode).toBe(500)
     expect(t1(lines)[0]).toMatchObject({ token: 'no_secret', tokenRoute: null, probe: 'absent', extraBodyKeys: null })
   })

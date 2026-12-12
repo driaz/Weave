@@ -81,7 +81,7 @@ function anthropicBody(events: Record<string, unknown>[] = ANTHROPIC_EVENTS): Re
 
 function build(overrides: Partial<CustomLlmDeps> = {}, env: Partial<ReturnType<CustomLlmDeps['getEnv']>> = {}) {
   const deps = {
-    getEnv: () => ({ enabled: '1', key: KEY, sessionSecret: SECRET, ...env }),
+    getEnv: () => ({ pipeline: 'agents', key: KEY, sessionSecret: SECRET, ...env }),
     prompts: PROMPTS,
     embedQuery: vi.fn(async () => [1, 0]),
     matchNodes: vi.fn(async () => NODES),
@@ -331,9 +331,9 @@ describe('translateStream', () => {
 })
 
 describe('POST /v1/chat/completions', () => {
-  it('is 404 unless the flag is exactly "1"', async () => {
-    for (const enabled of [undefined, '', '0', 'true']) {
-      const { app, deps } = build({}, { enabled })
+  it('is 404 unless VOICE_PIPELINE is exactly "agents"', async () => {
+    for (const pipeline of [undefined, '', 'app', '1', 'true', 'AGENTS', ' agents']) {
+      const { app, deps } = build({}, { pipeline })
       expect((await post(app, [{ role: 'user', content: 'hi' }])).statusCode).toBe(404)
       expect(deps.callAnthropic).not.toHaveBeenCalled()
     }

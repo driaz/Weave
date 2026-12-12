@@ -30,7 +30,8 @@ import { registerCustomLlmRoute } from './customLlm/route.js'
 import { WORKING_MEMORY_TABLE, createMemoryStore, loadVoicePrompts, supabaseMemoryStore, supabaseSessionReads } from './customLlm/deps.js'
 import { createKeepWarm, keepWarmIntervalMs } from './customLlm/keepWarm.js'
 import { sessionSecretUsable } from './customLlm/sessionToken.js'
-import { pipelineIsAgents, registerVoiceAgentTokenRoute } from './voiceAgentToken.js'
+import { registerVoiceAgentTokenRoute } from './voiceAgentToken.js'
+import { pipelineIsAgents } from './voicePipeline.js'
 import { supabaseOwnershipReads } from './voiceAgentTokenDeps.js'
 import { fetchConversation, supabaseAgentSessionStore } from './agentSessions/store.js'
 import { createSessionRecorder } from './agentSessions/sessionLog.js'
@@ -402,13 +403,18 @@ registerAgentRecallRoute(app, {
   ...supabaseRecallReads(admin),
 })
 
-// ElevenLabs Agents custom LLM (off unless CUSTOM_LLM_ENABLED=1). Its own
+// The one switch for voice on ElevenLabs Agents (voicePipeline.ts), read on
+// every request by both routes below: only 'agents' lets the token route
+// hand out credentials and the custom LLM answer.
+const voicePipeline = () => process.env.VOICE_PIPELINE
+
+// ElevenLabs Agents custom LLM (404 unless VOICE_PIPELINE=agents). Its own
 // route: the voice path above (/api/claude, /api/tts-stream) is untouched.
 // The board, anchor edge and user of a call come from the Weave session token
 // on each request, signed with VOICE_SESSION_SECRET. Working memory between
 // turns is in voice_working_memory, with this process's own copy as the fallback.
 const customLlmEnv = () => ({
-  enabled: process.env.CUSTOM_LLM_ENABLED,
+  pipeline: voicePipeline(),
   key: process.env.CUSTOM_LLM_KEY,
   sessionSecret: process.env.VOICE_SESSION_SECRET,
   fast: process.env.CUSTOM_LLM_FAST,
@@ -454,11 +460,10 @@ registerCustomLlmRoute(app, {
 })
 
 // What the app asks on Speak: which voice pipeline to run, with the
-// credentials for the Agents one. VOICE_PIPELINE is the switch; anything but
-// 'agents', or anything missing or failing behind it, answers 'app'.
+// credentials for the Agents one. Anything but VOICE_PIPELINE=agents, or
+// anything missing or failing behind it, answers 'app'.
 const voiceAgentEnv = () => ({
-  pipeline: process.env.VOICE_PIPELINE,
-  customLlmEnabled: process.env.CUSTOM_LLM_ENABLED,
+  pipeline: voicePipeline(),
   apiKey: process.env.ELEVENLABS_API_KEY,
   agentId: process.env.ELEVENLABS_AGENT_ID,
   sessionSecret: process.env.VOICE_SESSION_SECRET,
@@ -472,17 +477,24 @@ registerVoiceAgentTokenRoute(app, {
 app.log.info(
   {
     event: 'custom_llm.config',
-    enabled: customLlmEnv().enabled === '1',
+    pipeline: pipelineIsAgents(voicePipeline()) ? 'agents' : 'app',
     sessionSecret: sessionSecretUsable(customLlmEnv().sessionSecret),
     fast: customLlmEnv().fast === '1',
     promptCache: customLlmEnv().promptCache === '1',
     prompts: voicePrompts !== null,
-    pipeline: pipelineIsAgents(voiceAgentEnv().pipeline) ? 'agents' : 'app',
     agentId: Boolean(voiceAgentEnv().agentId),
     keepWarmMs: keepWarmIntervalMs(process.env.CUSTOM_LLM_KEEP_WARM_MS),
   },
   'custom llm config',
 )
+// Folded into VOICE_PIPELINE: say so if the old secret is still set, so
+// nobody unsets it expecting the endpoint to turn off.
+if (process.env.CUSTOM_LLM_ENABLED !== undefined) {
+  app.log.warn(
+    { event: 'custom_llm.stale_secret' },
+    'CUSTOM_LLM_ENABLED is set but no longer read: VOICE_PIPELINE is the one voice switch',
+  )
+}
 
 // Voice-session deposits: generated when a session ends (POST from the
 // client) with a periodic sweep as the backstop. DEPOSITS_AUTO_ENABLED is
@@ -558,9 +570,8 @@ if (summaryPrompt && depositGenerator && depositsOn()) {
 // above is still the path that has to work). The client asks for it at
 // hang-up; the sweep ends the sessions whose client never did. Neither is
 // behind a switch of its own: they act only on rows the token route labelled
-// 'agents', which it does only while VOICE_PIPELINE and CUSTOM_LLM_ENABLED
-// say so, and a call that was started has to be closed even if the switch
-// has been turned off since.
+// 'agents', which it does only while VOICE_PIPELINE says so, and a call that
+// was started has to be closed even if the switch has been turned off since.
 const UTTERANCE_EMBED_TIMEOUT_MS = 15_000
 const sessionFinalizer = createSessionFinalizer({
   ...agentSessions,

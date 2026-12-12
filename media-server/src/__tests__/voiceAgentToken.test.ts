@@ -6,7 +6,6 @@ import {
   CONVERSATION_TOKEN_URL,
   SIGNED_URL_URL,
   mintAgentCredential,
-  pipelineIsAgents,
   registerVoiceAgentTokenRoute,
   type VoiceAgentTokenDeps,
 } from '../voiceAgentToken'
@@ -75,14 +74,7 @@ describe('mintAgentCredential', () => {
   })
 })
 
-describe('the switch', () => {
-  it('is on for exactly "agents"', () => {
-    expect(pipelineIsAgents('agents')).toBe(true)
-    for (const flag of [undefined, '', 'app', 'Agents', '1', 'true', ' agents']) expect(pipelineIsAgents(flag)).toBe(false)
-  })
-})
-
-const ENV = { pipeline: 'agents', customLlmEnabled: '1', apiKey: 'xi-key', agentId: 'agent_1', sessionSecret: SECRET }
+const ENV = { pipeline: 'agents', apiKey: 'xi-key', agentId: 'agent_1', sessionSecret: SECRET }
 
 function build(overrides: Partial<VoiceAgentTokenDeps> = {}, env: Partial<typeof ENV> | Record<string, undefined> = {}) {
   const lines: Record<string, unknown>[] = []
@@ -169,13 +161,6 @@ describe('POST /api/voice-agent-token', () => {
           expect(deps.getSession).not.toHaveBeenCalled()
           expect(mintCalls(deps)).toBe(0)
         }
-      }
-    })
-
-    it('when CUSTOM_LLM_ENABLED is off', async () => {
-      for (const customLlmEnabled of [undefined, '0', 'true']) {
-        const { deps } = await expectApp(build({}, { customLlmEnabled }), 'endpoint_disabled')
-        expect(mintCalls(deps)).toBe(0)
       }
     })
 
