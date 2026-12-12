@@ -16,12 +16,18 @@
  * The card's timing. The SDK reports "listening" whenever the agent's audio
  * goes quiet, which happens between sentences, and it has no signal for "the
  * reply is over". So "Claude is speaking" is held through a short pause; only
- * a longer silence, or an interruption, ends the reply on the card. The card
- * then goes away, and comes back as "Your turn" only as a reminder (turnNudge).
+ * a longer silence, or an interruption, ends the reply on the card, which
+ * then reads "Your turn".
+ *
+ * A delay before "Your turn" can be set (YOUR_TURN_DELAY_MS, 0 by default):
+ * the card is then off screen for that long and comes back as a reminder,
+ * once the microphone has been quiet too (turnNudge). Both timings can be
+ * overridden per browser (voiceCardTiming), to try values on a call.
  */
 import { createNodeLogger } from '../../utils/logger'
 import { trackEvent } from '../eventTracker'
-import { createTurnNudge, TURN_NUDGE_MS, type TurnNudge } from './turnNudge'
+import { createTurnNudge, type TurnNudge } from './turnNudge'
+import { readVoiceCardTiming } from './voiceCardTiming'
 import { requestVoiceSessionEnd, type AgentConnection, type AgentCredential } from './voicePipelineSwitch'
 import { voiceSessionStore, type VoiceSessionError, type VoiceSessionStore } from './voiceSessionStore'
 
@@ -31,6 +37,8 @@ export const AGENTS_OPENING_MESSAGE = 'Begin.'
 export const WEAVE_PROBE_VALUE = 'weave-probe-ok'
 /** A pause in Claude's speech shorter than this does not change the card. */
 export const SPEECH_PAUSE_HOLD_MS = 1200
+/** How long after Claude's reply the card stays off screen before "Your turn". 0: no gap. */
+export const YOUR_TURN_DELAY_MS = 0
 
 /** The part of @elevenlabs/client this uses. */
 export interface AgentsSdkConversation {
@@ -66,9 +74,9 @@ export interface AgentsCallOptions {
   loadSdk?: () => Promise<AgentsSdk>
   requestEnd?: (sessionId: string) => Promise<void> | void
   track?: typeof trackEvent
-  /** Default SPEECH_PAUSE_HOLD_MS. 0: the card follows the SDK at once. */
+  /** Default: the browser's override, else SPEECH_PAUSE_HOLD_MS. 0: the card follows the SDK at once. */
   speechPauseHoldMs?: number
-  /** Default TURN_NUDGE_MS. 0: "Your turn" shows as soon as Claude's reply is over. */
+  /** Default: the browser's override, else YOUR_TURN_DELAY_MS. 0: "Your turn" shows as soon as Claude's reply is over. */
   turnNudgeMs?: number
 }
 
@@ -99,8 +107,9 @@ export function createAgentsCall(opts: AgentsCallOptions): AgentsCall {
   const track = opts.track ?? trackEvent
   const loadSdk = opts.loadSdk ?? ((): Promise<AgentsSdk> => import('@elevenlabs/client'))
   const log = createNodeLogger('voice-agents', opts.boardId)
-  const speechPauseHoldMs = opts.speechPauseHoldMs ?? SPEECH_PAUSE_HOLD_MS
-  const turnNudgeMs = opts.turnNudgeMs ?? TURN_NUDGE_MS
+  const overrides = readVoiceCardTiming()
+  const speechPauseHoldMs = opts.speechPauseHoldMs ?? overrides.speechPauseHoldMs ?? SPEECH_PAUSE_HOLD_MS
+  const turnNudgeMs = opts.turnNudgeMs ?? overrides.yourTurnDelayMs ?? YOUR_TURN_DELAY_MS
 
   let conversation: AgentsSdkConversation | null = null
   let correlationId: string | undefined
@@ -156,7 +165,7 @@ export function createAgentsCall(opts: AgentsCallOptions): AgentsCall {
     finish('error', { kind: error.kind, message: error.message })
   }
 
-  /** Claude's reply is over: the card goes away, with "Your turn" to come if the silence lasts. */
+  /** Claude's reply is over: "Your turn", at once or, with a delay set, after the card has been away. */
   function endAssistantTurn(): void {
     clearPause()
     if (store.getState().status !== 'assistant_speaking') return
@@ -226,6 +235,8 @@ export function createAgentsCall(opts: AgentsCallOptions): AgentsCall {
       emit('voice.session.started', 'success', {
         boardId: opts.boardId,
         connection: opts.connection?.credential.connectionType ?? null,
+        // What this call's card ran with, so a trial value can be read back.
+        cardTiming: { holdMs: speechPauseHoldMs, yourTurnMs: turnNudgeMs },
       })
 
       let started: AgentsSdkConversation
