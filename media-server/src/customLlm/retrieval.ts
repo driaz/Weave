@@ -127,7 +127,15 @@ export interface TurnPlan {
   /** The volatile system block (RELATED MATERIAL + SURFACED THIS SESSION), '' when both are absent. */
   volatile: string
   next: TurnMemory
-  counts: { relatedNodes: number; admittedDeposits: number; memoryBullets: number }
+  counts: {
+    relatedNodes: number
+    admittedDeposits: number
+    memoryBullets: number
+    /** Why relatedNodes is what it is: rows the RPC returned, those at or above the floor, and those of them surfaced on an earlier turn. */
+    nodesReturned: number
+    nodesAboveFloor: number
+    nodesAlreadySurfaced: number
+  }
 }
 
 /**
@@ -144,7 +152,11 @@ export function planTurn(
   const seenNodes = new Set(prior.seenNodes)
   const seenDeposits = new Set(prior.seenDeposits)
 
-  const novelNodes = nodeRows.filter((r) => r.similarity >= NODE_FLOOR && !seenNodes.has(r.ref_id))
+  const aboveFloor = nodeRows.filter((r) => r.similarity >= NODE_FLOOR)
+  const unseenNodes = aboveFloor.filter((r) => !seenNodes.has(r.ref_id))
+  // The cap counts new nodes only. The route asks for NODE_K rows beyond the
+  // ones already surfaced, so those cannot fill the band and keep new ones out.
+  const novelNodes = unseenNodes.slice(0, NODE_K)
   const nodeLines = novelNodes.map((r) => formatBullet(r.content))
   const related = nodeLines.join('\n').trim()
   const novelDeposits = rankedDeposits.slice(0, DEPOSIT_K).filter((d) => !seenDeposits.has(d.id))
@@ -184,6 +196,9 @@ export function planTurn(
       relatedNodes: related ? novelNodes.length : 0,
       admittedDeposits: novelDeposits.length,
       memoryBullets: prior.bullets.length,
+      nodesReturned: nodeRows.length,
+      nodesAboveFloor: aboveFloor.length,
+      nodesAlreadySurfaced: aboveFloor.length - unseenNodes.length,
     },
   }
 }

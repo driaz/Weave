@@ -156,7 +156,7 @@ describe('parity with the client voice path', () => {
     const related = client.buildRelatedMaterial([NODES[0], NODES[1]] as client.RetrievalRow[]) ?? undefined
     const base = { role: 'r', cadence: 'c', connectionContext: 'x', nodeContent: 'y' }
     expect(first.volatile).toBe(buildSystemBlocks({ ...base, relatedMaterial: related })[2])
-    expect(first.counts).toEqual({ relatedNodes: 2, admittedDeposits: 2, memoryBullets: 0 })
+    expect(first.counts).toEqual({ relatedNodes: 2, admittedDeposits: 2, memoryBullets: 0, nodesReturned: 3, nodesAboveFloor: 2, nodesAlreadySurfaced: 0 })
 
     // Turn 2: the same rows come back; nothing is new, everything is SURFACED.
     const memory = new Map<string, client.WorkingMemoryEntry>()
@@ -167,6 +167,8 @@ describe('parity with the client voice path', () => {
     expect(second.volatile).toBe(buildSystemBlocks({ ...base, workingMemory: surfaced })[2])
     expect(second.next.bullets).toEqual(first.next.bullets)
     expect(second.next.lastUserVector).toEqual([0, 1])
+    // The log says why nothing was new: both rows above the floor had already surfaced.
+    expect(second.counts).toMatchObject({ relatedNodes: 0, nodesReturned: 3, nodesAboveFloor: 2, nodesAlreadySurfaced: 2 })
   })
 
   it('lays the system blocks out like toSystemParam', () => {
@@ -184,6 +186,26 @@ describe('planTurn', () => {
     expect(total).toBeLessThanOrEqual(server.WORKING_MEMORY_MAX_CHARS)
     expect(plan.next.bullets.at(-1)).toBe('- fresh deposit')
     expect(plan.next.bullets[0]).not.toBe(prior.bullets[0])
+  })
+
+  it('counts only new nodes against the cap, so surfaced ones cannot crowd them out', () => {
+    const row = (i: number): server.NodeRow => ({ ref_id: `n${String(i)}`, content: `Card number ${String(i)}.`, similarity: 0.9 - i * 0.01 })
+    // The six best rows surfaced on an earlier turn; three more clear the floor behind them.
+    const seen = Array.from({ length: server.NODE_K }, (_, i) => row(i))
+    const prior = { ...server.EMPTY_MEMORY, seenNodes: seen.map((r) => r.ref_id) }
+    const plan = server.planTurn(prior, [...seen, row(6), row(7), row(8)], [], [1])
+    expect(plan.volatile).toContain('RELATED MATERIAL')
+    for (const i of [6, 7, 8]) expect(plan.volatile).toContain(`Card number ${String(i)}.`)
+    expect(plan.next.seenNodes).toHaveLength(server.NODE_K + 3)
+    expect(plan.counts).toMatchObject({ relatedNodes: 3, nodesReturned: 9, nodesAboveFloor: 9, nodesAlreadySurfaced: 6 })
+  })
+
+  it('never surfaces more than NODE_K new nodes in one turn', () => {
+    const rows = Array.from({ length: server.NODE_K + 2 }, (_, i): server.NodeRow => ({ ref_id: `n${String(i)}`, content: `Card number ${String(i)}.`, similarity: 0.9 - i * 0.01 }))
+    const plan = server.planTurn(server.EMPTY_MEMORY, rows, [], [1])
+    expect(plan.counts.relatedNodes).toBe(server.NODE_K)
+    expect(plan.next.seenNodes).toEqual(rows.slice(0, server.NODE_K).map((r) => r.ref_id))
+    expect(plan.volatile).not.toContain(`Card number ${String(server.NODE_K)}.`)
   })
 })
 
@@ -342,6 +364,8 @@ describe('POST /v1/chat/completions', () => {
     expect(volatile).toContain('restraint as a form of nerve')
     // Follow-up query: this turn blended with the prior user vector.
     expect(deps.matchNodes.mock.calls[1]?.[0].queryVector).toEqual(server.blendQueryVectors([0, 1], [1, 0]))
+    // Two nodes surfaced on the first turn, so the second asks for two rows more than the cap.
+    expect(deps.matchNodes.mock.calls.map((c) => c[0].cap)).toEqual([server.NODE_K, server.NODE_K + 2])
     // A different call with a different first utterance starts from nothing.
     await post(app, [{ role: 'assistant', content: 'Opening.' }, { role: 'user', content: 'Unrelated call.' }])
     expect(sentBody(deps, 2).system[2]?.text).not.toContain('SURFACED THIS SESSION')
@@ -496,7 +520,7 @@ describe('POST /v1/chat/completions', () => {
     await post(app, [{ role: 'user', content: 'hi' }])
     const turn = lines.filter((l) => l.event === 'custom_llm.turn')
     expect(turn).toHaveLength(1)
-    expect(turn[0]).toMatchObject({ outcome: 'completed', turn: 1, relatedNodes: 2, admittedDeposits: 2, stopReason: 'end_turn', firstDeltaType: 'thinking_delta', retrievalFailures: [] })
+    expect(turn[0]).toMatchObject({ outcome: 'completed', turn: 1, relatedNodes: 2, admittedDeposits: 2, nodesReturned: 3, nodesAboveFloor: 2, nodesAlreadySurfaced: 0, stopReason: 'end_turn', firstDeltaType: 'thinking_delta', retrievalFailures: [] })
     for (const field of ['retrievalMs', 'firstDeltaMs', 'firstTokenMs', 'streamEndMs', 'opusFirstDeltaMs', 'opusFirstTextMs']) expect(turn[0]?.[field]).toEqual(expect.any(Number))
     // Time to first Opus token is counted from the Anthropic request, so it cannot exceed the from-received figure.
     expect(turn[0]?.opusFirstTextMs as number).toBeLessThanOrEqual(turn[0]?.firstTokenMs as number)
