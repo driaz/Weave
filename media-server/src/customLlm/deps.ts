@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { parseStoredEmbedding, parseTurnMemory, type DepositRow, type TurnMemory } from './retrieval.js'
+import { parseStoredEmbedding, parseTurnMemory, type DepositRow, type TurnMemory, type UserNodeRow } from './retrieval.js'
 import type { CustomLlmDeps, MemoryStore, SharedMemoryStore, VoicePrompts } from './route.js'
 import {
   assembleEdgeContext,
@@ -140,6 +140,48 @@ export async function loadUserDeposits(client: SupabaseClient, userId: string): 
   return rows
 }
 
+/** The thin-summary guard of match_retrieval_context: a shorter summary matches on vector and says nothing. */
+export const NODE_SUMMARY_MIN_CHARS = 20
+
+/**
+ * One user's embedded cards on every board they still have, for the
+ * cross-board band. The same eligibility as match_retrieval_context (not
+ * archived, has an embedding, a summary worth reading), over all boards
+ * instead of one. RLS is bypassed here, so both reads carry the user filter;
+ * an embedding whose board is gone has no name to surface under and is left
+ * unread.
+ */
+export async function loadUserNodes(client: SupabaseClient, userId: string): Promise<UserNodeRow[]> {
+  const boards = await client.from('boards').select('id, name').eq('user_id', userId)
+  if (boards.error) throw new Error(`boards: ${boards.error.message}`)
+  // weave_embeddings.board_id is text holding the board's uuid, lowercase on both sides (migration 037).
+  const boardsById = new Map<string, { id: string; name: string }>()
+  for (const raw of (boards.data ?? []) as { id: unknown; name: unknown }[]) {
+    if (typeof raw.id === 'string') boardsById.set(raw.id.toLowerCase(), { id: raw.id, name: typeof raw.name === 'string' ? raw.name : '' })
+  }
+  if (boardsById.size === 0) return []
+
+  const embeddings = await client
+    .from('weave_embeddings')
+    .select('board_id, node_id, content_summary, embedding')
+    .eq('user_id', userId)
+    .is('archived_at', null)
+    .not('embedding', 'is', null)
+    .in('board_id', [...boardsById.keys()])
+  if (embeddings.error) throw new Error(`weave_embeddings: ${embeddings.error.message}`)
+
+  const rows: UserNodeRow[] = []
+  for (const raw of (embeddings.data ?? []) as { board_id: unknown; node_id: unknown; content_summary: unknown; embedding: unknown }[]) {
+    const board = typeof raw.board_id === 'string' ? boardsById.get(raw.board_id.toLowerCase()) : undefined
+    const content = typeof raw.content_summary === 'string' ? raw.content_summary.trim() : ''
+    const embedding = parseStoredEmbedding(raw.embedding)
+    if (board && typeof raw.node_id === 'string' && content.length >= NODE_SUMMARY_MIN_CHARS && embedding) {
+      rows.push({ boardId: board.id, nodeId: raw.node_id, boardName: board.name, content, embedding })
+    }
+  }
+  return rows
+}
+
 const EDGE_COLUMNS = 'id, source_node_id, target_node_id, relationship_label, data'
 const NODE_COLUMNS = 'id, card_type, link_type, url, title, description, text_content, data'
 
@@ -192,19 +234,21 @@ export async function loadSessionContext(client: SupabaseClient, claims: Session
 }
 
 /**
- * The route's two per-call reads, each loaded once per voice session and
+ * The route's per-call reads, each loaded once per voice session and
  * shared by every request of the call (and by every request that arrives
  * while a load is in flight, so not tied to one request's abort signal).
- * Deposit rows carry 3072-dim embeddings, so few corpora are kept at once.
+ * Deposit and node rows carry 3072-dim embeddings, so few corpora are kept at once.
  */
 export function supabaseSessionReads(
   client: SupabaseClient,
   ttlMs = SESSION_TOKEN_TTL_SECONDS * 1000,
-): Pick<CustomLlmDeps, 'loadContext' | 'loadDeposits'> {
+): Required<Pick<CustomLlmDeps, 'loadContext' | 'loadDeposits' | 'loadNodes'>> {
   const contexts = memoize<SessionContext>(ttlMs, 100)
   const deposits = memoize<DepositRow[]>(ttlMs, 10)
+  const nodes = memoize<UserNodeRow[]>(ttlMs, 10)
   return {
     loadContext: (claims) => contexts(claims.sessionId, () => loadSessionContext(client, claims)),
     loadDeposits: (claims) => deposits(claims.sessionId, () => loadUserDeposits(client, claims.userId)),
+    loadNodes: (claims) => nodes(claims.sessionId, () => loadUserNodes(client, claims.userId)),
   }
 }

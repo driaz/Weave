@@ -171,6 +171,29 @@ describe('parity with the client voice path', () => {
     expect(second.counts).toMatchObject({ relatedNodes: 0, nodesReturned: 3, nodesAboveFloor: 2, nodesAlreadySurfaced: 2 })
   })
 
+  it('differs from the client block by the cross-board band and nothing else', () => {
+    // The client voice path has no cross-board band. With no rows handed in
+    // (every assertion above), the server renders the client's bytes; with
+    // rows, taking the band's own lines back out leaves the client's bytes.
+    const cross: server.CrossBoardRow[] = [
+      { key: 'other-board:n1', boardName: 'Philosophy and Art', content: 'A card saved on another board.', embedding: [1, 0], similarity: 0.9 },
+    ]
+    const band = `\n\n${server.CROSS_BOARD_FRAMING}\n- [Philosophy and Art] A card saved on another board.`
+    const base = { role: 'r', cadence: 'c', connectionContext: 'x', nodeContent: 'y' }
+    const related = client.buildRelatedMaterial([NODES[0], NODES[1]] as client.RetrievalRow[]) ?? undefined
+    const first = server.planTurn(server.EMPTY_MEMORY, NODES, DEPOSITS, [1, 0], cross)
+    expect(first.volatile.split(band)).toHaveLength(2)
+    expect(first.volatile.replace(band, '')).toBe(buildSystemBlocks({ ...base, relatedMaterial: related })[2])
+    // The existing counts are untouched: the band reports beside them.
+    expect(first.counts).toEqual(server.planTurn(server.EMPTY_MEMORY, NODES, DEPOSITS, [1, 0]).counts)
+
+    // Next turn the card is in memory: SURFACED differs from the client's by its one bullet.
+    const second = server.planTurn(first.next, NODES, DEPOSITS, [0, 1], cross)
+    const bullet = '\n- [Philosophy and Art] A card saved on another board.'
+    expect(second.volatile.split(bullet)).toHaveLength(2)
+    expect(second.volatile.replace(bullet, '')).toBe(server.planTurn(server.planTurn(server.EMPTY_MEMORY, NODES, DEPOSITS, [1, 0]).next, NODES, DEPOSITS, [0, 1]).volatile)
+  })
+
   it('lays the system blocks out like toSystemParam', () => {
     const blocks = buildSystemBlocks({ role: 'ROLE', cadence: 'FOLLOWUP', connectionContext: CONTEXT.connectionContext, nodeContent: CONTEXT.nodeContent })
     const ours = buildSystem(PROMPTS, { opening: false, context: CONTEXT, volatile: '\n\nV' })

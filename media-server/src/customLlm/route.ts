@@ -3,14 +3,20 @@ import type { FastifyInstance } from 'fastify'
 import { keysMatch, withTimeout } from '../agentRecall.js'
 import { SSE_DONE, chunk, translateStream, type StreamSummary } from './openaiStream.js'
 import {
+  DEPOSIT_K,
   EMPTY_MEMORY,
   NODE_K,
   blendQueryVectors,
+  crossBoardK,
+  maxCosine,
   planTurn,
+  rankCrossBoard,
   rankDeposits,
+  type CrossBoardRow,
   type DepositRow,
   type NodeRow,
   type TurnMemory,
+  type UserNodeRow,
 } from './retrieval.js'
 import { buildStableBlock, type SessionContext } from './sessionContext.js'
 import { readSessionToken, sessionSecretUsable, type SessionClaims } from './sessionToken.js'
@@ -67,8 +73,9 @@ export interface CustomLlmDeps {
    * `pipeline` is the voice switch (VOICE_PIPELINE): the route answers 404 unless it is 'agents'.
    * `fast` = '1' asks for Opus fast mode (same model, faster output, premium price).
    * `promptCache` = '1' moves the working-memory block behind the history so the history caches.
+   * `crossBoardK` (CROSS_BOARD_NODE_K) is how many cards of the user's other boards a turn may surface: unset is CROSS_BOARD_K, '0' turns the band off.
    */
-  getEnv: () => { pipeline?: string; key?: string; sessionSecret?: string; fast?: string; promptCache?: string }
+  getEnv: () => { pipeline?: string; key?: string; sessionSecret?: string; fast?: string; promptCache?: string; crossBoardK?: string }
   /** Null when the prompt files could not be read: the route answers 503. */
   prompts: VoicePrompts | null
   embedQuery: (text: string, signal: AbortSignal) => Promise<number[]>
@@ -80,6 +87,12 @@ export interface CustomLlmDeps {
   loadContext: (claims: SessionClaims) => Promise<SessionContext>
   /** The deposit corpus of the token's user. Expected to cache per session; throws on a read error. */
   loadDeposits: (claims: SessionClaims) => Promise<DepositRow[]>
+  /**
+   * The embedded cards of the token's user on all of their boards, for the
+   * cross-board band. Expected to cache per session; throws on a read error.
+   * Without it the band is off.
+   */
+  loadNodes?: (claims: SessionClaims) => Promise<UserNodeRow[]>
   /** POST one Messages request (stream: true) and return the raw response. */
   callAnthropic: (body: Record<string, unknown>, signal: AbortSignal) => Promise<Response>
   /** This process's own memory: what a turn falls back to when the shared store has nothing or fails. */
@@ -346,24 +359,52 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
     let nodeRows: NodeRow[] = []
     let deposits: DepositRow[] = []
     let embedMs: number | null = null
+    // The cross-board band: cards of the user's other boards, ranked here
+    // from a per-call corpus as deposits are. Off without the read or at K = 0.
+    const loadNodes = deps.loadNodes
+    const crossK = loadNodes ? crossBoardK(env.crossBoardK) : 0
+    let crossRows: CrossBoardRow[] = []
+    let crossBoardMs: number | null = null
     if (latest) {
-      // The deposit corpus does not depend on the embedding; start both at once.
+      // Neither corpus depends on the embedding; all three start at once.
       const corpus = bounded('deposits', [] as DepositRow[], () => deps.loadDeposits(claims))
+      const nodesStartedAt = Date.now()
+      let nodesLoadMs = 0
+      const nodeCorpus =
+        loadNodes && crossK > 0
+          ? bounded('crossBoard', [] as UserNodeRow[], () => loadNodes(claims)).finally(() => {
+              nodesLoadMs = Date.now() - nodesStartedAt
+            })
+          : null
       userVector = await bounded('embed', null as number[] | null, (signal) => deps.embedQuery(latest, signal))
       embedMs = Date.now() - receivedAt
       if (userVector) {
         const before = await priorLoading
         queryVector = blendQueryVectors(userVector, before.lastUserVector)
+        // seenNodes also holds the cross-board keys, so the RPC may be asked for a few rows more than it needs.
         nodeRows = await nodeBand(queryVector, before.seenNodes.length)
         deposits = rankDeposits(await corpus, queryVector)
+        if (nodeCorpus) {
+          // Like the deposit corpus: started with the embedding and bounded by
+          // the same timeout, so by now it is cached, loaded or given up on.
+          const rows = await nodeCorpus
+          const rankStartedAt = Date.now()
+          crossRows = rankCrossBoard(rows, queryVector, boardId)
+          // The wait for the corpus (near zero once the session's is cached) plus the ranking.
+          crossBoardMs = nodesLoadMs + (Date.now() - rankStartedAt)
+        }
       }
-    } else if (isOpener && context.edgeVector) {
-      // The app's opener: the query is the anchor edge's stored embedding, no embed call.
-      queryVector = context.edgeVector
-      nodeRows = await nodeBand(queryVector, 0)
+    } else if (isOpener) {
+      // The opener leaves the band out but starts the load, so the first turn finds the corpus cached.
+      if (loadNodes && crossK > 0) loadNodes(claims).catch(() => {})
+      if (context.edgeVector) {
+        // The app's opener: the query is the anchor edge's stored embedding, no embed call.
+        queryVector = context.edgeVector
+        nodeRows = await nodeBand(queryVector, 0)
+      }
     }
     const prior = await priorLoading
-    const plan = planTurn(prior, nodeRows, deposits, userVector)
+    const plan = planTurn(prior, nodeRows, deposits, userVector, crossRows, crossK)
     const key = memoryKey(claims.sessionId, userTexts)
     // The shared write is not awaited: the next turn is seconds away. A request
     // ElevenLabs has already cancelled leaves it out. One write at a time, so
@@ -517,6 +558,12 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
       memoryReadMs,
       memoryWrite,
       ...plan.counts,
+      crossBoardReturned: plan.crossBoard.returned,
+      crossBoardAboveFloor: plan.crossBoard.aboveFloor,
+      crossBoardSurfaced: plan.crossBoard.surfaced.length,
+      crossBoardMs,
+      // How close a surfaced cross-board card sits to this turn's top deposits: a high figure is the same thought twice.
+      crossBoardDepositCosine: maxCosine(plan.crossBoard.surfaced, deposits.slice(0, DEPOSIT_K)),
       textChars: summary.textChars,
       stopReason: summary.stopReason,
       usage: summary.usage,
