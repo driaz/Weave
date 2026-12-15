@@ -206,6 +206,8 @@ export function buildCachedPrompt(
   return { system, messages }
 }
 
+const roundSimilarity = (value: number): number => Number(value.toFixed(4))
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
@@ -561,6 +563,11 @@ export function registerCustomLlmRoute(app: FastifyInstance, deps: CustomLlmDeps
       crossBoardReturned: plan.crossBoard.returned,
       crossBoardAboveFloor: plan.crossBoard.aboveFloor,
       crossBoardSurfaced: plan.crossBoard.surfaced.length,
+      // Which cards surfaced and how close each was, to see a card come back and to place the floor. Ids only, never text.
+      crossBoardKeys: plan.crossBoard.surfaced.map((r) => r.key),
+      crossBoardSimilarities: plan.crossBoard.surfaced.map((r) => roundSimilarity(r.similarity)),
+      // The best card on any other board this turn, surfaced before or not: how far down the ranking the picks have gone.
+      crossBoardTopSimilarity: crossRows[0] ? roundSimilarity(crossRows[0].similarity) : null,
       crossBoardMs,
       // How close a surfaced cross-board card sits to this turn's top deposits: a high figure is the same thought twice.
       crossBoardDepositCosine: maxCosine(plan.crossBoard.surfaced, deposits.slice(0, DEPOSIT_K)),
