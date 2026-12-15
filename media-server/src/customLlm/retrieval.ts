@@ -9,6 +9,9 @@ export const NODE_K = 6
 export const DEPOSIT_K = 6
 export const BLEND_CURRENT = 0.65
 export const BLEND_PRIOR = 0.35
+/** Cards from the user's other boards: fewer than the board's own, and a higher bar to clear. */
+export const CROSS_BOARD_K = 2
+export const CROSS_BOARD_FLOOR = 0.6
 export const ITEM_MAX_CHARS = 600
 export const WORKING_MEMORY_MAX_CHARS = 8000
 
@@ -30,6 +33,17 @@ export const WORKING_MEMORY_FRAMING =
 
 const CURATED_HEADER = 'Things you saved that relate to this edge:'
 
+/** Leads the cross-board lines inside RELATED MATERIAL. The client voice path has no such band. */
+export const CROSS_BOARD_FRAMING =
+  "These come from the listener's other boards, not this one; when you connect to one, name the board it lives on:"
+
+/** CROSS_BOARD_NODE_K: unset is the default, 0 turns the band off, anything unusable is the default. */
+export function crossBoardK(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === '') return CROSS_BOARD_K
+  const value = Number(raw)
+  return Number.isInteger(value) && value >= 0 ? value : CROSS_BOARD_K
+}
+
 export interface NodeRow {
   ref_id: string
   content: string
@@ -42,6 +56,26 @@ export interface DepositRow {
   embedding: number[]
 }
 
+/** One embedded card of the user's, on any of their boards. */
+export interface UserNodeRow {
+  boardId: string
+  /** The client node id: a per-board counter, so the same id exists on many boards. */
+  nodeId: string
+  boardName: string
+  content: string
+  embedding: number[]
+}
+
+/** A card on another board, scored against this turn's query. */
+export interface CrossBoardRow {
+  /** `${boardId}:${nodeId}`: what the seen set and working memory know the card by. */
+  key: string
+  boardName: string
+  content: string
+  embedding: number[]
+  similarity: number
+}
+
 /** What one turn leaves for the next: surfaced bullets, what has been seen, and the raw user vector. */
 export interface TurnMemory {
   bullets: string[]
@@ -51,7 +85,10 @@ export interface TurnMemory {
    * then treated as having no node.
    */
   bulletNodes?: (string | null)[]
-  /** Nodes whose bullet is in `bullets` now. A node whose bullet the cap dropped leaves this list and can surface again. */
+  /**
+   * Nodes whose bullet is in `bullets` now. A node whose bullet the cap dropped leaves this list and can surface again.
+   * A card of this board is its client node id; a card of another board is its `${boardId}:${nodeId}` key.
+   */
   seenNodes: string[]
   seenDeposits: string[]
   lastUserVector: number[] | null
@@ -110,6 +147,53 @@ export function rankDeposits(corpus: DepositRow[], queryVector: number[]): Depos
     .map((s) => s.row)
 }
 
+export const crossBoardKey = (boardId: string, nodeId: string): string => `${boardId}:${nodeId}`
+
+/**
+ * The cards on the user's other boards, ranked by similarity, key as the
+ * tiebreak. The current board's own cards are the board band's business and
+ * are left out, and so is a card whose text is already on the current board
+ * or on a better-ranked row: the same card saved to two boards is one card.
+ * No floor and no cap: planTurn applies both.
+ */
+export function rankCrossBoard(corpus: UserNodeRow[], queryVector: number[], currentBoardId: string): CrossBoardRow[] {
+  const here = currentBoardId.toLowerCase()
+  const taken = new Set<string>()
+  const elsewhere: CrossBoardRow[] = []
+  for (const row of corpus) {
+    if (row.boardId.toLowerCase() === here) taken.add(row.content.trim())
+    else {
+      elsewhere.push({
+        key: crossBoardKey(row.boardId, row.nodeId),
+        boardName: row.boardName,
+        content: row.content,
+        embedding: row.embedding,
+        similarity: cosineSimilarity(row.embedding, queryVector),
+      })
+    }
+  }
+  return elsewhere
+    .sort((x, y) => y.similarity - x.similarity || (x.key < y.key ? -1 : x.key > y.key ? 1 : 0))
+    .filter((row) => {
+      const text = row.content.trim()
+      if (taken.has(text)) return false
+      taken.add(text)
+      return true
+    })
+}
+
+/** The highest cosine between any of `rows` and any of `deposits`; null when either is empty. */
+export function maxCosine(rows: { embedding: number[] }[], deposits: { embedding: number[] }[]): number | null {
+  let best: number | null = null
+  for (const row of rows) {
+    for (const deposit of deposits) {
+      const similarity = cosineSimilarity(row.embedding, deposit.embedding)
+      if (best === null || similarity > best) best = similarity
+    }
+  }
+  return best
+}
+
 /** A stored halfvec read back through PostgREST ("[0.1,...]" or an array); null when unparseable. */
 export function parseStoredEmbedding(value: unknown): number[] | null {
   let parsed: unknown = value
@@ -138,6 +222,12 @@ export function formatBullet(content: string): string {
   return `- ${truncate(content)}`
 }
 
+/** A cross-board bullet: the card's text behind its board's name, on one line. */
+export function formatCrossBoardBullet(row: Pick<CrossBoardRow, 'boardName' | 'content'>): string {
+  const board = row.boardName.replace(/\s+/g, ' ').trim() || 'another board'
+  return `- [${board}] ${truncate(row.content)}`
+}
+
 export interface TurnPlan {
   /** The volatile system block (RELATED MATERIAL + SURFACED THIS SESSION), '' when both are absent. */
   volatile: string
@@ -153,6 +243,12 @@ export interface TurnPlan {
     /** Nodes whose bullet the cap dropped this turn: they can surface again. */
     nodesDropped: number
   }
+  /**
+   * The cross-board band, beside `counts` rather than in it: ranked rows
+   * handed in, those at or above CROSS_BOARD_FLOOR, and the ones that
+   * surfaced this turn.
+   */
+  crossBoard: { returned: number; aboveFloor: number; surfaced: CrossBoardRow[] }
 }
 
 /**
@@ -161,12 +257,21 @@ export interface TurnPlan {
  * new nodes and the new top deposits enter memory for the next turn. A node
  * is held back only while its bullet is in memory: once the cap drops the
  * bullet, the node can surface again on a turn where it clears the floor.
+ *
+ * `crossBoardRows` are the ranked cards of the user's other boards
+ * (rankCrossBoard). At most `crossBoardCap` new ones at or above
+ * CROSS_BOARD_FLOOR render inside RELATED MATERIAL on their own lines, each
+ * behind its board's name, and enter memory and the seen set under their
+ * composite key, so the cap and the resurfacing rule treat them as any node.
+ * With none, every byte is what it was before the band existed.
  */
 export function planTurn(
   prior: TurnMemory,
   nodeRows: NodeRow[],
   rankedDeposits: DepositRow[],
   userVector: number[] | null,
+  crossBoardRows: CrossBoardRow[] = [],
+  crossBoardCap: number = CROSS_BOARD_K,
 ): TurnPlan {
   const seenNodes = new Set(prior.seenNodes)
   const seenDeposits = new Set(prior.seenDeposits)
@@ -178,11 +283,17 @@ export function planTurn(
   const novelNodes = unseenNodes.slice(0, NODE_K)
   const nodeLines = novelNodes.map((r) => formatBullet(r.content))
   const related = nodeLines.join('\n').trim()
+  const crossAboveFloor = crossBoardRows.filter((r) => r.similarity >= CROSS_BOARD_FLOOR)
+  const novelCross = crossAboveFloor.filter((r) => !seenNodes.has(r.key)).slice(0, Math.max(crossBoardCap, 0))
+  const crossLines = novelCross.map(formatCrossBoardBullet)
   const novelDeposits = rankedDeposits.slice(0, DEPOSIT_K).filter((d) => !seenDeposits.has(d.id))
 
   const sections: string[] = []
-  if (related) {
-    sections.push('---', 'RELATED MATERIAL', `${RELATED_MATERIAL_FRAMING}\n\n${CURATED_HEADER}\n${related}`)
+  if (related || crossLines.length > 0) {
+    const parts = [RELATED_MATERIAL_FRAMING]
+    if (related) parts.push(`${CURATED_HEADER}\n${related}`)
+    if (crossLines.length > 0) parts.push(`${CROSS_BOARD_FRAMING}\n${crossLines.join('\n')}`)
+    sections.push('---', 'RELATED MATERIAL', parts.join('\n\n'))
   }
   if (prior.bullets.length > 0) {
     sections.push('---', 'SURFACED THIS SESSION', `${WORKING_MEMORY_FRAMING}\n\n${prior.bullets.join('\n')}`)
@@ -197,6 +308,11 @@ export function planTurn(
       seenNodes.add(r.ref_id)
     }
   }
+  novelCross.forEach((r, i) => {
+    bullets.push(crossLines[i] ?? formatCrossBoardBullet(r))
+    bulletNodes.push(r.key)
+    seenNodes.add(r.key)
+  })
   for (const d of novelDeposits) {
     bullets.push(formatBullet(d.body))
     bulletNodes.push(null)
@@ -230,5 +346,6 @@ export function planTurn(
       nodesAlreadySurfaced: aboveFloor.length - unseenNodes.length,
       nodesDropped,
     },
+    crossBoard: { returned: crossBoardRows.length, aboveFloor: crossAboveFloor.length, surfaced: novelCross },
   }
 }

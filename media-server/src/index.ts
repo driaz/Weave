@@ -29,6 +29,7 @@ import { createDepositSweep } from './deposits/depositsSweep.js'
 import { registerCustomLlmRoute } from './customLlm/route.js'
 import { WORKING_MEMORY_TABLE, createMemoryStore, loadVoicePrompts, supabaseMemoryStore, supabaseSessionReads } from './customLlm/deps.js'
 import { createKeepWarm, keepWarmIntervalMs } from './customLlm/keepWarm.js'
+import { crossBoardK } from './customLlm/retrieval.js'
 import { sessionSecretUsable } from './customLlm/sessionToken.js'
 import { registerVoiceAgentTokenRoute } from './voiceAgentToken.js'
 import { pipelineIsAgents } from './voicePipeline.js'
@@ -419,6 +420,7 @@ const customLlmEnv = () => ({
   sessionSecret: process.env.VOICE_SESSION_SECRET,
   fast: process.env.CUSTOM_LLM_FAST,
   promptCache: process.env.CUSTOM_LLM_PROMPT_CACHE,
+  crossBoardK: process.env.CROSS_BOARD_NODE_K,
 })
 const voicePrompts = loadVoicePrompts()
 // An Agents call's records on its voice_sessions row (migration 047).
@@ -481,6 +483,7 @@ app.log.info(
     sessionSecret: sessionSecretUsable(customLlmEnv().sessionSecret),
     fast: customLlmEnv().fast === '1',
     promptCache: customLlmEnv().promptCache === '1',
+    crossBoardK: crossBoardK(customLlmEnv().crossBoardK),
     prompts: voicePrompts !== null,
     agentId: Boolean(voiceAgentEnv().agentId),
     keepWarmMs: keepWarmIntervalMs(process.env.CUSTOM_LLM_KEEP_WARM_MS),
