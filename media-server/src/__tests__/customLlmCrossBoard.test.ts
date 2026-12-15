@@ -441,6 +441,32 @@ describe('POST /v1/chat/completions with the cross-board band', () => {
     expect(turn?.crossBoardDepositCosine as number).toBeGreaterThan(0.8)
   })
 
+  it('logs which cards surfaced, how close each was, and the best card of the turn', async () => {
+    const { app, turnLine } = build()
+    await post(app, TURN_1)
+    expect(turnLine()).toMatchObject({
+      crossBoardKeys: [`${ART}:2`, `${TECH}:2`],
+      crossBoardSimilarities: [0.9, 0.8],
+      crossBoardTopSimilarity: 0.9,
+    })
+    // Next turn the two best are in memory: the pick is the third card, and the top figure shows how far below the best it sits.
+    await post(app, [...TURN_1, { role: 'assistant', content: 'Reply.' }, { role: 'user', content: 'Go on.' }])
+    expect(turnLine()).toMatchObject({ crossBoardKeys: [`${ART}:7`], crossBoardSimilarities: [0.7], crossBoardTopSimilarity: 0.9 })
+    // Ids and numbers only: no card text and no board name reaches the log.
+    const logged = JSON.stringify(turnLine())
+    for (const text of [ART_2.content, ART_7.content, 'Philosophy and Art']) expect(logged).not.toContain(text)
+  })
+
+  it('logs an empty list and no top figure when the band did not run', async () => {
+    const off = build({}, { crossBoardK: '0' })
+    await post(off.app, TURN_1)
+    expect(off.turnLine()).toMatchObject({ crossBoardKeys: [], crossBoardSimilarities: [], crossBoardTopSimilarity: null })
+    // Nothing above the floor: nothing surfaced, and the top figure still says how close the best card came.
+    const far = build({ loadNodes: vi.fn(async () => [HERE_2, TECH_9]) })
+    await post(far.app, TURN_1)
+    expect(far.turnLine()).toMatchObject({ crossBoardKeys: [], crossBoardSimilarities: [], crossBoardTopSimilarity: 0.59, crossBoardSurfaced: 0 })
+  })
+
   it('carries a surfaced card into the next turn under its composite key', async () => {
     const { app, deps, turnLine } = build()
     await post(app, TURN_1)
