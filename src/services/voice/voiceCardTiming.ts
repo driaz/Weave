@@ -11,7 +11,7 @@
 
 /** How long "Claude is speaking" holds through a pause in his speech. */
 export const VOICE_CARD_HOLD_KEY = 'weave.voiceCard.holdMs'
-/** How long after Claude's reply the card stays off screen before "Your turn". 0: no gap. */
+/** How long after Claude's reply the card stays off screen before "Listening". 0: no gap. */
 export const VOICE_CARD_YOUR_TURN_KEY = 'weave.voiceCard.yourTurnMs'
 
 export const MAX_HOLD_OVERRIDE_MS = 5000

@@ -32,7 +32,7 @@
  *     state throws.
  *   - turnPromptHeld marks a stay in listening that began with
  *     playbackEndedNaturally({ holdTurnPrompt: true }): the card is off
- *     screen until showTurnPrompt() brings it back as "Your turn", or the
+ *     screen until showTurnPrompt() brings it back as "Listening", or the
  *     turn moves on. Only the Agents call asks for it.
  *     It is absent, not false, on every other state, and any change of
  *     status clears it.
@@ -80,7 +80,7 @@ export interface VoiceSessionState {
   substep: VoiceSessionSubstep | null
   sessionId: string | null
   turnId: string | null
-  /** Listening, with the card and its "Your turn" held back until showTurnPrompt(). Absent otherwise. */
+  /** Listening, with the card and its "Listening" held back until showTurnPrompt(). Absent otherwise. */
   turnPromptHeld?: boolean
 }
 
@@ -112,7 +112,7 @@ export interface VoiceSessionStore {
   ttsFailed(error: VoiceSessionError): void
 
   playbackEndedNaturally(opts?: { holdTurnPrompt?: boolean }): void
-  /** The silence has lasted: show the held "Your turn". Valid in listening only. */
+  /** The silence has lasted: show the held "Listening". Valid in listening only. */
   showTurnPrompt(): void
 
   userClickedRetry(): void

@@ -17,9 +17,9 @@
  * goes quiet, which happens between sentences, and it has no signal for "the
  * reply is over". So "Claude is speaking" is held through a short pause; only
  * a longer silence, or an interruption, ends the reply on the card, which
- * then reads "Your turn".
+ * then reads "Listening".
  *
- * A delay before "Your turn" can be set (YOUR_TURN_DELAY_MS, 0 by default):
+ * A delay before "Listening" can be set (YOUR_TURN_DELAY_MS, 0 by default):
  * the card is then off screen for that long and comes back as a reminder,
  * once the microphone has been quiet too (turnNudge). Both timings can be
  * overridden per browser (voiceCardTiming), to try values on a call.
@@ -37,7 +37,7 @@ export const AGENTS_OPENING_MESSAGE = 'Begin.'
 export const WEAVE_PROBE_VALUE = 'weave-probe-ok'
 /** A pause in Claude's speech shorter than this does not change the card. */
 export const SPEECH_PAUSE_HOLD_MS = 1200
-/** How long after Claude's reply the card stays off screen before "Your turn". 0: no gap. */
+/** How long after Claude's reply the card stays off screen before "Listening". 0: no gap. */
 export const YOUR_TURN_DELAY_MS = 0
 
 /** The part of @elevenlabs/client this uses. */
@@ -46,7 +46,13 @@ export interface AgentsSdkConversation {
   sendUserMessage(text: string): void
   /** The microphone level, 0 to 1. */
   getInputVolume(): number
+  /** The microphone's spectrum now, 100 Hz to 8 kHz, one byte a bin. */
+  getInputByteFrequencyData(): Uint8Array
+  /** The same for Claude's voice. */
+  getOutputByteFrequencyData(): Uint8Array
 }
+
+export type VoiceAudioSide = 'input' | 'output'
 
 export type AgentsSdkStartOptions = AgentCredential & {
   dynamicVariables: Record<string, string>
@@ -76,7 +82,7 @@ export interface AgentsCallOptions {
   track?: typeof trackEvent
   /** Default: the browser's override, else SPEECH_PAUSE_HOLD_MS. 0: the card follows the SDK at once. */
   speechPauseHoldMs?: number
-  /** Default: the browser's override, else YOUR_TURN_DELAY_MS. 0: "Your turn" shows as soon as Claude's reply is over. */
+  /** Default: the browser's override, else YOUR_TURN_DELAY_MS. 0: "Listening" shows as soon as Claude's reply is over. */
   turnNudgeMs?: number
 }
 
@@ -85,6 +91,8 @@ export interface AgentsCall {
   start(): Promise<void>
   /** Stop and Close: end the call (or dismiss its error) and take the card away. */
   hangUp(): void
+  /** The spectrum of either side now, for the card's bars. Null when the call is not live or has no meter. */
+  readFrequencyData(side: VoiceAudioSide): Uint8Array | null
 }
 
 type EndReason = 'user_closed' | 'agent_ended' | 'error'
@@ -165,7 +173,7 @@ export function createAgentsCall(opts: AgentsCallOptions): AgentsCall {
     finish('error', { kind: error.kind, message: error.message })
   }
 
-  /** Claude's reply is over: "Your turn", at once or, with a delay set, after the card has been away. */
+  /** Claude's reply is over: "Listening", at once or, with a delay set, after the card has been away. */
   function endAssistantTurn(): void {
     clearPause()
     if (store.getState().status !== 'assistant_speaking') return
@@ -284,6 +292,17 @@ export function createAgentsCall(opts: AgentsCallOptions): AgentsCall {
       started.sendUserMessage(AGENTS_OPENING_MESSAGE)
       // Claude opens the conversation, as on the app's pipeline.
       store.initComplete()
+    },
+
+    readFrequencyData(side) {
+      try {
+        if (!conversation) return null
+        return side === 'input'
+          ? conversation.getInputByteFrequencyData()
+          : conversation.getOutputByteFrequencyData()
+      } catch {
+        return null
+      }
     },
 
     hangUp() {
