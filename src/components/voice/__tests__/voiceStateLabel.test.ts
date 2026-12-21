@@ -5,11 +5,11 @@ import { isVoiceCardVisible, voiceStateLabel } from '../voiceStateLabel'
 describe('voiceStateLabel', () => {
   it.each<[VoiceSessionStatus, string]>([
     ['idle', ''],
-    ['initializing', 'Setting up…'],
-    ['listening', 'Your turn'],
-    ['user_speaking', 'Listening…'],
-    ['processing_user_turn', 'Thinking…'],
-    ['assistant_speaking', 'Claude is speaking…'],
+    ['initializing', 'Setting up'],
+    ['listening', 'Listening'],
+    ['user_speaking', 'Listening'],
+    ['processing_user_turn', 'Thinking'],
+    ['assistant_speaking', 'Claude is speaking'],
   ])('%s reads "%s"', (status, label) => {
     expect(voiceStateLabel({ status, error: null })).toBe(label)
   })

@@ -63,6 +63,8 @@ function harness(
       order.push(`sdk.sendUserMessage:${text}`)
     }),
     getInputVolume: vi.fn(() => 0),
+    getInputByteFrequencyData: vi.fn(() => new Uint8Array([1])),
+    getOutputByteFrequencyData: vi.fn(() => new Uint8Array([2])),
   }
   const session = deferred<typeof conversation>()
   let options: AgentsSdkStartOptions | null = null
@@ -449,8 +451,8 @@ describe('a call that ends by itself', () => {
   })
 })
 
-describe("the card's timing on an Agents call, with a 4 s delay before \"Your turn\"", () => {
-  /** The default 1.2 s hold on pauses, and "Your turn" as a reminder after 4 s of silence. */
+describe("the card's timing on an Agents call, with a 4 s delay before \"Listening\"", () => {
+  /** The default 1.2 s hold on pauses, and "Listening" as a reminder after 4 s of silence. */
   const timed = () => harness({ speechPauseHoldMs: undefined, turnNudgeMs: TURN_NUDGE_MS })
   const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms)
   /** Claude's audio goes quiet and stays quiet past the hold. */
@@ -466,7 +468,7 @@ describe("the card's timing on an Agents call, with a 4 s delay before \"Your tu
     vi.useRealTimers()
   })
 
-  it('the hold is 1.2 s, "Your turn" has no delay by default, and a reminder waits 4 s unless told otherwise', () => {
+  it('the hold is 1.2 s, "Listening" has no delay by default, and a reminder waits 4 s unless told otherwise', () => {
     expect(SPEECH_PAUSE_HOLD_MS).toBe(1200)
     expect(YOUR_TURN_DELAY_MS).toBe(0)
     expect(TURN_NUDGE_MS).toBe(4000)
@@ -499,7 +501,7 @@ describe("the card's timing on an Agents call, with a 4 s delay before \"Your tu
     expect(h.store.getState().status).toBe('listening')
   })
 
-  it('a silence longer than the hold ends the reply: the card goes quiet, without "Your turn"', async () => {
+  it('a silence longer than the hold ends the reply: the card goes quiet, without "Listening"', async () => {
     const h = timed()
     await h.connect()
     h.statuses.length = 0
@@ -508,7 +510,7 @@ describe("the card's timing on an Agents call, with a 4 s delay before \"Your tu
     expect(h.store.getState()).toMatchObject({ status: 'listening', turnPromptHeld: true })
   })
 
-  it('shows "Your turn" once the silence has lasted about 4 s, and not before', async () => {
+  it('shows "Listening" once the silence has lasted about 4 s, and not before', async () => {
     const h = timed()
     await h.connect()
     await replyEnds(h)
@@ -519,7 +521,7 @@ describe("the card's timing on an Agents call, with a 4 s delay before \"Your tu
     expect(h.store.getState().turnPromptHeld).toBeUndefined()
   })
 
-  it('does not show "Your turn" while the user is speaking', async () => {
+  it('does not show "Listening" while the user is speaking', async () => {
     const h = timed()
     h.conversation.getInputVolume.mockReturnValue(0.02) // the room, during Claude's opener
     await h.connect()
@@ -650,7 +652,7 @@ describe("the card's timing on an Agents call, with a 4 s delay before \"Your tu
     expect(h.conversation.getInputVolume).toHaveBeenCalledTimes(4)
   })
 
-  it('with both timings at 0 the card follows the SDK at once and shows "Your turn" at once', async () => {
+  it('with both timings at 0 the card follows the SDK at once and shows "Listening" at once', async () => {
     const h = harness()
     await h.connect()
     h.sdk().onModeChange({ mode: 'listening' })
@@ -678,7 +680,7 @@ describe("the card's timing on an Agents call, by default and with the browser's
     vi.unstubAllGlobals()
   })
 
-  it('shows "Your turn" the moment the hold ends: the card never leaves the screen', async () => {
+  it('shows "Listening" the moment the hold ends: the card never leaves the screen', async () => {
     const h = byDefault()
     await h.connect()
     h.statuses.length = 0
@@ -708,7 +710,7 @@ describe("the card's timing on an Agents call, by default and with the browser's
     expect(h.statuses).toEqual([])
   })
 
-  it('shows "Your turn" at once when the user interrupts', async () => {
+  it('shows "Listening" at once when the user interrupts', async () => {
     const h = byDefault()
     await h.connect()
     h.sdk().onInterruption()
@@ -716,7 +718,7 @@ describe("the card's timing on an Agents call, by default and with the browser's
     expect(h.store.getState().turnPromptHeld).toBeUndefined()
   })
 
-  it('goes "Your turn", "Thinking", "Claude is speaking" through a user turn', async () => {
+  it('goes "Listening", "Thinking", "Claude is speaking" through a user turn', async () => {
     const h = byDefault()
     await h.connect()
     h.sdk().onModeChange({ mode: 'listening' })
@@ -782,5 +784,26 @@ describe("the card's timing on an Agents call, by default and with the browser's
     const h = harness({ speechPauseHoldMs: 50, turnNudgeMs: 0 })
     await h.connect()
     expect(cardTiming(h)).toEqual({ holdMs: 50, yourTurnMs: 0 })
+  })
+})
+
+describe("the spectrum for the card's bars", () => {
+  it('is null until the call is live, then follows the side asked for, and is null after hang-up', async () => {
+    const h = harness()
+    expect(h.call.readFrequencyData('input')).toBeNull()
+    await h.connect()
+    expect(h.call.readFrequencyData('input')).toEqual(new Uint8Array([1]))
+    expect(h.call.readFrequencyData('output')).toEqual(new Uint8Array([2]))
+    h.call.hangUp()
+    expect(h.call.readFrequencyData('input')).toBeNull()
+  })
+
+  it('a meter that throws reads as no data', async () => {
+    const h = harness()
+    await h.connect()
+    h.conversation.getInputByteFrequencyData.mockImplementation(() => {
+      throw new Error('no analyser')
+    })
+    expect(h.call.readFrequencyData('input')).toBeNull()
   })
 })

@@ -1,11 +1,11 @@
 /**
- * "Your turn" as a reminder on an Agents call.
+ * "Listening" as a reminder on an Agents call.
  *
- * Only used when a delay before "Your turn" is set (agentsCall's
+ * Only used when a delay before "Listening" is set (agentsCall's
  * YOUR_TURN_DELAY_MS, or the browser's override); with no delay the card
- * reads "Your turn" as soon as Claude's reply is over and this is not created.
+ * reads "Listening" as soon as Claude's reply is over and this is not created.
  *
- * With a delay, the card is off screen after Claude's reply and "Your turn"
+ * With a delay, the card is off screen after Claude's reply and "Listening"
  * is due once nobody has spoken for that long. The microphone has to be quiet
  * for that time too, so the reminder does not appear while the user is
  * mid-answer.
@@ -15,7 +15,7 @@
  * call, sampled from the moment the call connects.
  */
 
-/** How long Claude and the microphone must both be quiet before "Your turn" shows. */
+/** How long Claude and the microphone must both be quiet before "Listening" shows. */
 export const TURN_NUDGE_MS = 4000
 export const TURN_NUDGE_POLL_MS = 250
 /** A microphone level this far above the call's quietest counts as the user speaking (the meter runs 0 to 1). */

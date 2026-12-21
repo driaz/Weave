@@ -31,7 +31,7 @@ import {
 } from './vadController'
 import { voiceSessionStore } from './voiceSessionStore'
 import { voiceSessionController } from './voiceSessionController'
-import { createAgentsCall, type AgentsCall } from './agentsCall'
+import { createAgentsCall, type AgentsCall, type VoiceAudioSide } from './agentsCall'
 import { requestAgentCredential } from './voicePipelineSwitch'
 import type { AnchorHint, BoardSnapshot } from '../../persistence'
 
@@ -179,6 +179,14 @@ export function voiceUserClickedRetry(): Promise<void> {
     return beginVoiceSession(input)
   }
   return activeController?.userClickedRetry() ?? Promise.resolve()
+}
+
+/**
+ * The spectrum of the microphone or of Claude's voice now, for the card's
+ * bars. Null on the app's pipeline, which exposes none.
+ */
+export function voiceReadFrequencyData(side: VoiceAudioSide): Uint8Array | null {
+  return activeAgentsCall?.readFrequencyData(side) ?? null
 }
 
 /**
